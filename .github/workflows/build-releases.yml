@@ -78,12 +78,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
           ls -la release-assets
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber --repo "$REPO"
           else
             gh release create "$TAG" release-assets/* \
+              --repo "$REPO" \
               --title "WiFi Pulse $TAG" \
               --notes "Desktop builds for macOS (Apple Silicon and Intel) and Windows."
           fi
