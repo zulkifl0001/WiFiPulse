@@ -5,9 +5,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+import webbrowser
 from contextlib import asynccontextmanager
-from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -19,7 +19,7 @@ from config import ASSET_DIR, settings
 from db import MonitorDB
 from demo_mode import DemoMonitor
 from monitor import NetworkMonitor
-from routers import ArcherVR300Client, GenericLanAdapter, RouterAdapter
+from routers import ROUTER_BRANDS, RouterAdapter, connect_and_authenticate, create_router_adapter
 from setup_helper import (
     auto_setup_all,
     check_windows_firewall_dns,
@@ -55,10 +55,12 @@ if IS_DEMO_SERVER:
     demo_preview: DemoMonitor = monitor  # type: ignore[assignment]
 else:
     db = MonitorDB(settings.db_path)
-    if EFFECTIVE_MODE == "generic" or (EFFECTIVE_MODE == "auto" and not settings.router_pass):
-        router = GenericLanAdapter(settings.router_host)
-    else:
-        router = ArcherVR300Client(settings.router_host, settings.router_user, settings.router_pass)
+    router = create_router_adapter(
+        EFFECTIVE_MODE,
+        settings.router_host,
+        settings.router_user,
+        settings.router_pass,
+    )
     monitor = NetworkMonitor(
         router=router,
         db=db,
@@ -117,6 +119,22 @@ class RouterSetupBody(BaseModel):
     router_host: str = "auto"
     router_user: str = "admin"
     router_pass: str = ""
+
+
+class DnsBlockBody(BaseModel):
+    blocked: bool = True
+
+
+class KickBody(BaseModel):
+    duration_sec: int = 15
+
+
+_router_window_opener: Callable[[str], bool] | None = None
+
+
+def set_router_window_opener(fn: Callable[[str], bool]) -> None:
+    global _router_window_opener
+    _router_window_opener = fn
 
 
 @app.get("/")
@@ -297,6 +315,110 @@ async def toggle_traffic_monitor(body: ToggleBody) -> dict[str, Any]:
         return {"ok": False, "enabled": False, "error": "Not supported in Universal LAN Mode"}
     ok = await asyncio.to_thread(router.set_traffic_monitor, body.enabled)
     return {"ok": ok, "enabled": body.enabled}
+
+
+@app.get("/api/router/brands")
+async def get_router_brands() -> dict[str, Any]:
+    return {
+        "brands": ROUTER_BRANDS,
+        "active_adapter": router.adapter_name if router is not None else "demo",
+    }
+
+
+@app.post("/api/router/connect")
+async def post_router_connect(body: RouterSetupBody) -> dict[str, Any]:
+    if IS_DEMO_SERVER:
+        return {"ok": True, "demo": True, "message": "Demo Mode router login simulated."}
+    host = (body.router_host or "").strip()
+    if not host or host.lower() == "auto":
+        host = settings.router_host
+    brand = (body.router_mode or "auto").strip().lower()
+    user = (body.router_user or ("root" if brand == "openwrt" else "admin")).strip() or "admin"
+    password = body.router_pass or ""
+    if not password:
+        return {"ok": False, "error": "Please enter your router admin password.", "router_url": f"http://{host}"}
+
+    client, resolved_brand, err = await asyncio.to_thread(connect_and_authenticate, brand, host, user, password)
+    if client is None:
+        return {
+            "ok": False,
+            "unsupported_brand": True,
+            "router_url": f"http://{host}",
+            "error": (
+                f"Could not sign in automatically ({err}). "
+                "Your router may use a different brand protocol or password; click 'Open Router Admin Window Directly' below to sign in directly."
+            ),
+        }
+
+    global router
+    router = client
+    if isinstance(monitor, NetworkMonitor):
+        monitor.set_router(client)
+    try:
+        await asyncio.to_thread(save_router_config, resolved_brand, host, user, password)
+    except Exception:
+        pass
+    return {
+        "ok": True,
+        "brand": resolved_brand,
+        "router_host": host,
+        "message": f"Signed in via {resolved_brand}! Router controls are now unlocked.",
+    }
+
+
+@app.post("/api/router/open-admin")
+async def post_router_open_admin() -> dict[str, Any]:
+    host = router.host if router is not None else settings.router_host
+    url = f"http://{host}"
+    if _router_window_opener is not None:
+        opened = _router_window_opener(url)
+        if opened:
+            return {"ok": True, "url": url, "mode": "window"}
+    try:
+        webbrowser.open(url)
+        return {"ok": True, "url": url, "mode": "browser"}
+    except Exception as exc:
+        return {"ok": False, "url": url, "error": str(exc)}
+
+
+@app.post("/api/devices/{mac}/dns-block")
+async def post_device_dns_block(mac: str, body: DnsBlockBody) -> dict[str, Any]:
+    return await asyncio.to_thread(monitor.set_dns_block, mac, body.blocked)
+
+
+@app.post("/api/devices/{mac}/kick")
+async def post_device_kick(mac: str, body: KickBody) -> dict[str, Any]:
+    return await asyncio.to_thread(monitor.kick_device, mac, body.duration_sec)
+
+
+@app.post("/api/devices/{mac}/ban")
+async def post_device_ban(mac: str) -> dict[str, Any]:
+    return await asyncio.to_thread(monitor.ban_device, mac)
+
+
+@app.post("/api/devices/{mac}/unban")
+async def post_device_unban(mac: str) -> dict[str, Any]:
+    return await asyncio.to_thread(monitor.unban_device, mac)
+
+
+@app.post("/api/demo/devices/{mac}/dns-block")
+async def post_demo_device_dns_block(mac: str, body: DnsBlockBody) -> dict[str, Any]:
+    return demo_preview.set_dns_block(mac, body.blocked)
+
+
+@app.post("/api/demo/devices/{mac}/kick")
+async def post_demo_device_kick(mac: str, body: KickBody) -> dict[str, Any]:
+    return demo_preview.kick_device(mac, body.duration_sec)
+
+
+@app.post("/api/demo/devices/{mac}/ban")
+async def post_demo_device_ban(mac: str) -> dict[str, Any]:
+    return demo_preview.ban_device(mac)
+
+
+@app.post("/api/demo/devices/{mac}/unban")
+async def post_demo_device_unban(mac: str) -> dict[str, Any]:
+    return demo_preview.unban_device(mac)
 
 
 @app.post("/api/router/lan-dns")

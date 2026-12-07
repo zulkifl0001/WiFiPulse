@@ -293,6 +293,106 @@
     }
   }
 
+  // Fluctuation X-Ray (?) help tooltip (hover/focus) & info modal (click)
+  const xrayBtn = $("btn-xray-help");
+  const xrayTip = $("xray-tooltip");
+  const xrayDialog = $("xray-info-dialog");
+  if (xrayBtn && xrayTip) {
+    const hasPopover = Object.hasOwn(HTMLElement.prototype, "popover");
+    const hasInterest = "interestForElement" in HTMLButtonElement.prototype;
+    let showTimer = null;
+    let hideTimer = null;
+    let suppressFocusUntil = 0;
+
+    const isTipOpen = () => (hasPopover ? xrayTip.matches(":popover-open") : xrayTip.classList.contains(":popover-open"));
+
+    const positionXrayTipFallback = () => {
+      if (CSS.supports("position-area: block-end")) return;
+      const r = xrayBtn.getBoundingClientRect();
+      xrayTip.style.position = "fixed";
+      xrayTip.style.inset = "auto";
+      xrayTip.style.margin = "0";
+      const tipW = Math.min(340, window.innerWidth - 24);
+      const left = Math.max(12, Math.min(r.left, window.innerWidth - tipW - 12));
+      xrayTip.style.left = `${left}px`;
+      const estH = 210;
+      if (r.bottom + 8 + estH > window.innerHeight && r.top - 8 - estH > 12) {
+        xrayTip.style.top = "auto";
+        xrayTip.style.bottom = `${window.innerHeight - r.top + 8}px`;
+      } else {
+        xrayTip.style.bottom = "auto";
+        xrayTip.style.top = `${r.bottom + 8}px`;
+      }
+    };
+
+    const showXrayTooltip = () => {
+      clearTimeout(hideTimer);
+      positionXrayTipFallback();
+      if (hasPopover) {
+        try {
+          if (!isTipOpen()) xrayTip.showPopover();
+        } catch (_) {}
+      } else {
+        xrayTip.classList.add(":popover-open");
+      }
+    };
+
+    const hideXrayTooltip = () => {
+      clearTimeout(showTimer);
+      clearTimeout(hideTimer);
+      if (hasPopover) {
+        try {
+          if (isTipOpen()) xrayTip.hidePopover();
+        } catch (_) {}
+      } else {
+        xrayTip.classList.remove(":popover-open");
+      }
+    };
+
+    if (!hasInterest) {
+      const scheduleShow = () => {
+        clearTimeout(hideTimer);
+        if (isTipOpen()) return;
+        showTimer = setTimeout(showXrayTooltip, 150);
+      };
+      const scheduleHide = () => {
+        clearTimeout(showTimer);
+        hideTimer = setTimeout(hideXrayTooltip, 180);
+      };
+      xrayBtn.addEventListener("mouseenter", scheduleShow);
+      xrayBtn.addEventListener("mouseleave", scheduleHide);
+      xrayTip.addEventListener("mouseenter", () => clearTimeout(hideTimer));
+      xrayTip.addEventListener("mouseleave", scheduleHide);
+      xrayBtn.addEventListener("focus", () => {
+        if (Date.now() < suppressFocusUntil) return;
+        showXrayTooltip();
+      });
+      xrayBtn.addEventListener("blur", () => {
+        setTimeout(() => {
+          if (document.activeElement !== xrayBtn && !xrayTip.contains(document.activeElement)) {
+            hideXrayTooltip();
+          }
+        }, 0);
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && isTipOpen()) hideXrayTooltip();
+      });
+    }
+
+    xrayBtn.addEventListener("click", () => {
+      hideXrayTooltip();
+      if (xrayDialog && !("commandForElement" in HTMLButtonElement.prototype)) {
+        if (!xrayDialog.open) xrayDialog.showModal();
+      }
+    });
+    if (xrayDialog) {
+      xrayDialog.addEventListener("close", () => {
+        suppressFocusUntil = Date.now() + 250;
+        hideXrayTooltip();
+      });
+    }
+  }
+
   // Render devices table IN PLACE (never nuke tbody.innerHTML on live ticks)
   function renderDevicesTable(devices) {
     const showOffline = $("show-offline").checked;
@@ -376,7 +476,19 @@
       bandEl.className = "badge dev-band " + (d.band === "5GHz" ? "badge-5g" : d.band === "LAN" ? "badge-lan" : "badge-24g");
 
       const dnsEl = tr.querySelector(".dev-dns");
-      if (d.dns_state === "bypassed") {
+      if (d.router_banned) {
+        dnsEl.textContent = "Banned";
+        dnsEl.className = "badge dev-dns badge-danger";
+        dnsEl.title = "Blocked by router Access Control Blacklist";
+      } else if (d.is_kicking) {
+        dnsEl.textContent = "Kicking...";
+        dnsEl.className = "badge dev-dns badge-danger";
+        dnsEl.title = "Temporarily blocked to drop connection";
+      } else if (d.dns_blocked) {
+        dnsEl.textContent = "DNS Blocked";
+        dnsEl.className = "badge dev-dns badge-danger";
+        dnsEl.title = "All DNS queries blocked locally";
+      } else if (d.dns_state === "bypassed") {
         dnsEl.textContent = "Encrypted DNS?";
         dnsEl.className = "badge dev-dns badge-dns-warn";
         dnsEl.title = d.dns_hint || "";
@@ -449,16 +561,35 @@
     applySort(currentSort.colIndex, currentSort.type, currentSort.dir);
   }
 
-  // Canvas chart helper (High-DPI)
-  function drawLineChart(canvas, seriesList, yLabelFn, minMaxFloor = 1) {
+  // Canvas chart helper (High-DPI) + lightweight synchronized hover scrubbing
+  const chartStates = new Map();
+  const chartHover = { main: null, device: null };
+  const chartRaf = { main: 0, device: 0 };
+
+  function formatChartTime(ts, includeSeconds = true) {
+    if (ts == null) return "--";
+    const d = new Date(Number(ts) * 1000);
+    if (Number.isNaN(d.getTime())) return "--";
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    if (!includeSeconds) return `${hh}:${mm}`;
+    const ss = String(d.getSeconds()).padStart(2, "0");
+    return `${hh}:${mm}:${ss}`;
+  }
+
+  function drawLineChart(canvas, seriesList, yLabelFn, minMaxFloor = 1, opts = {}) {
     if (!canvas) return;
     const rect = canvas.parentElement.getBoundingClientRect();
     if (rect.width < 20 || rect.height < 20) return;
     const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.floor(rect.width * dpr);
-    canvas.height = Math.floor(rect.height * dpr);
+    const cw = Math.floor(rect.width * dpr);
+    const ch = Math.floor(rect.height * dpr);
+    if (canvas.width !== cw || canvas.height !== ch) {
+      canvas.width = cw;
+      canvas.height = ch;
+    }
     const ctx = canvas.getContext("2d");
-    ctx.scale(dpr, dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     const W = rect.width;
     const H = rect.height;
@@ -469,7 +600,9 @@
     ctx.clearRect(0, 0, W, H);
 
     let maxY = minMaxFloor;
+    let count = 0;
     for (const s of seriesList) {
+      if (s.values.length > count) count = s.values.length;
       for (const v of s.values) {
         if (v != null && v > maxY) maxY = v;
       }
@@ -480,6 +613,7 @@
     ctx.fillStyle = "#8b9bb4";
     ctx.font = "11px ui-monospace, Consolas, monospace";
     ctx.lineWidth = 1;
+    ctx.textAlign = "left";
 
     for (let i = 0; i <= 4; i++) {
       const y = pad.t + (ph * i) / 4;
@@ -489,6 +623,20 @@
       ctx.stroke();
       const val = maxY * (1 - i / 4);
       ctx.fillText(yLabelFn(val), 4, y + 4);
+    }
+
+    const timestamps = opts.timestamps || [];
+    if (timestamps.length >= 2) {
+      const yTick = H - 6;
+      const midIdx = Math.floor((timestamps.length - 1) / 2);
+      ctx.fillStyle = "rgba(139, 155, 180, 0.78)";
+      ctx.textAlign = "left";
+      ctx.fillText(formatChartTime(timestamps[0], false), pad.l, yTick);
+      ctx.textAlign = "center";
+      ctx.fillText(formatChartTime(timestamps[midIdx], false), pad.l + pw / 2, yTick);
+      ctx.textAlign = "right";
+      ctx.fillText(formatChartTime(timestamps[timestamps.length - 1], false), W - pad.r, yTick);
+      ctx.textAlign = "left";
     }
 
     for (const s of seriesList) {
@@ -515,43 +663,182 @@
       }
       ctx.stroke();
     }
+
+    if (canvas.id) {
+      chartStates.set(canvas.id, { canvas, seriesList, yLabelFn, minMaxFloor, opts, pad, pw, ph, W, H, count });
+    }
+
+    const hoverIdx = opts.syncGroup ? chartHover[opts.syncGroup] : null;
+    const tip = opts.tooltipEl || null;
+    if (hoverIdx != null && count >= 2) {
+      const idx = Math.max(0, Math.min(count - 1, hoverIdx));
+      const hx = pad.l + (pw * idx) / Math.max(1, count - 1);
+
+      ctx.save();
+      ctx.strokeStyle = "rgba(226, 232, 240, 0.42)";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(hx, pad.t);
+      ctx.lineTo(hx, pad.t + ph);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      for (const s of seriesList) {
+        const v = idx < s.values.length ? s.values[idx] : null;
+        if (v == null) continue;
+        const hy = pad.t + ph * (1 - Math.min(1, v / maxY));
+        ctx.fillStyle = "rgba(226, 232, 240, 0.18)";
+        ctx.beginPath();
+        ctx.arc(hx, hy, 6, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = s.color;
+        ctx.strokeStyle = "#0b101c";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(hx, hy, 3.8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      if (tip) {
+        const tsLabel = idx < timestamps.length ? formatChartTime(timestamps[idx], true) : `Point #${idx + 1}`;
+        let html = `<div class="chart-tip-time">${esc(tsLabel)}</div>`;
+        for (const s of seriesList) {
+          const v = idx < s.values.length ? s.values[idx] : null;
+          const valText = s.formatVal ? s.formatVal(v) : (v == null ? "--" : String(v));
+          html += `<div class="chart-tip-row">`
+            + `<span class="chart-tip-label"><i class="chart-tip-dot" style="background:${esc(s.color)}"></i>${esc(s.label || "")}</span>`
+            + `<span class="chart-tip-val">${esc(valText)}</span>`
+            + `</div>`;
+        }
+        tip.innerHTML = html;
+        tip.classList.remove("hidden");
+        const tipW = tip.offsetWidth || 150;
+        const preferLeft = hx < pad.l + pw * 0.56 ? hx + 12 : hx - tipW - 12;
+        const clampedLeft = Math.max(pad.l + 4, Math.min(preferLeft, W - tipW - 4));
+        tip.style.left = `${clampedLeft}px`;
+      }
+    } else if (tip) {
+      tip.classList.add("hidden");
+    }
   }
+
+  function redrawChartGroup(syncGroup) {
+    if (chartRaf[syncGroup]) return;
+    chartRaf[syncGroup] = requestAnimationFrame(() => {
+      chartRaf[syncGroup] = 0;
+      for (const st of chartStates.values()) {
+        if (st.opts?.syncGroup === syncGroup) {
+          drawLineChart(st.canvas, st.seriesList, st.yLabelFn, st.minMaxFloor, st.opts);
+        }
+      }
+    });
+  }
+
+  function attachChartHover(canvasId, syncGroup) {
+    const canvas = $(canvasId);
+    if (!canvas) return;
+    const onMove = (e) => {
+      const st = chartStates.get(canvasId);
+      if (!st || st.count < 2) return;
+      const rect = canvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const ratio = Math.max(0, Math.min(1, (mx - st.pad.l) / Math.max(1, st.pw)));
+      const idx = Math.round(ratio * (st.count - 1));
+      if (chartHover[syncGroup] !== idx) {
+        chartHover[syncGroup] = idx;
+        redrawChartGroup(syncGroup);
+      }
+    };
+    const onLeave = () => {
+      if (chartHover[syncGroup] !== null) {
+        chartHover[syncGroup] = null;
+        redrawChartGroup(syncGroup);
+      }
+    };
+    canvas.addEventListener("pointermove", onMove);
+    canvas.addEventListener("pointerdown", onMove);
+    canvas.addEventListener("pointerleave", onLeave);
+    canvas.addEventListener("pointercancel", onLeave);
+  }
+
+  attachChartHover("chart-bw", "main");
+  attachChartHover("chart-rtt", "main");
+  attachChartHover("chart-device", "device");
 
   function renderCharts(history) {
     const slice = (history || []).slice(-180);
+    const tsSlice = slice.map((s) => s.ts);
     drawLineChart(
       $("chart-bw"),
       [
-        { color: "#22d3ee", values: slice.map((s) => (s.total_dl_bps || 0) / 1e6) },
-        { color: "#a78bfa", values: slice.map((s) => (s.total_ul_bps || 0) / 1e6) },
+        {
+          label: "Download",
+          color: "#22d3ee",
+          values: slice.map((s) => (s.total_dl_bps || 0) / 1e6),
+          formatVal: (v) => (v == null ? "--" : `${v.toFixed(2)} Mbps`),
+        },
+        {
+          label: "Upload",
+          color: "#a78bfa",
+          values: slice.map((s) => (s.total_ul_bps || 0) / 1e6),
+          formatVal: (v) => (v == null ? "--" : `${v.toFixed(2)} Mbps`),
+        },
       ],
       (v) => `${v.toFixed(1)}M`,
-      1
+      1,
+      { timestamps: tsSlice, syncGroup: "main", tooltipEl: $("tip-bw") }
     );
     drawLineChart(
       $("chart-rtt"),
       [
-        { color: "#fbbf24", values: slice.map((s) => s.wan_rtt_ms) },
-        { color: "#34d399", values: slice.map((s) => s.gw_rtt_ms) },
+        {
+          label: "Gateway",
+          color: "#34d399",
+          values: slice.map((s) => s.gw_rtt_ms),
+          formatVal: (v) => (v == null ? "No reply" : `${v.toFixed(1)} ms`),
+        },
+        {
+          label: "Internet",
+          color: "#fbbf24",
+          values: slice.map((s) => s.wan_rtt_ms),
+          formatVal: (v) => (v == null ? "No reply" : `${v.toFixed(1)} ms`),
+        },
       ],
       (v) => `${Math.round(v)}ms`,
-      20
+      20,
+      { timestamps: tsSlice, syncGroup: "main", tooltipEl: $("tip-rtt") }
     );
     if (selectedMac && !$("device-detail").classList.contains("hidden")) {
       drawLineChart(
         $("chart-device"),
         [
-          { color: "#22d3ee", values: deviceHistory.map((s) => (s.dl_bps || 0) / 1e6) },
-          { color: "#a78bfa", values: deviceHistory.map((s) => (s.ul_bps || 0) / 1e6) },
+          {
+            label: "Download",
+            color: "#22d3ee",
+            values: deviceHistory.map((s) => (s.dl_bps || 0) / 1e6),
+            formatVal: (v) => (v == null ? "--" : `${v.toFixed(2)} Mbps`),
+          },
+          {
+            label: "Upload",
+            color: "#a78bfa",
+            values: deviceHistory.map((s) => (s.ul_bps || 0) / 1e6),
+            formatVal: (v) => (v == null ? "--" : `${v.toFixed(2)} Mbps`),
+          },
         ],
         (v) => `${v.toFixed(2)}M`,
-        0.5
+        0.5,
+        { timestamps: deviceHistory.map((s) => s.ts), syncGroup: "device", tooltipEl: $("tip-device") }
       );
     }
   }
 
   async function selectDevice(mac) {
     selectedMac = mac;
+    chartHover.device = null;
     $("device-detail").classList.remove("hidden");
     const rawDev = latestState?.devices?.find((d) => d.mac === mac);
     const dev = rawDev ? maskDevice(rawDev) : null;
@@ -560,6 +847,7 @@
     $("detail-sub").textContent = dev
       ? `${dev.ip} · ${dev.mac_display || dev.mac} · ${dev.band} · ${dev.vendor}${actLabel}`
       : mac;
+    if (typeof updateDetailAccessBar === "function") updateDetailAccessBar(rawDev);
 
     const base = apiPrefix();
     const [histRes, actRes] = await Promise.all([
@@ -938,8 +1226,10 @@
       if (selDev) {
         deviceHistory.push({ ts: state.timestamp, dl_bps: selDev.dl_bps, ul_bps: selDev.ul_bps });
         if (deviceHistory.length > 300) deviceHistory.shift();
+        if (typeof updateDetailAccessBar === "function") updateDetailAccessBar(selDev);
       }
     }
+    if (typeof renderBlockedPanel === "function") renderBlockedPanel(state);
 
     // Radios cards
     const rg = $("radios-grid");
@@ -1367,7 +1657,7 @@
     showSetupFeedback("Router DHCP DNS updated to Safe Fallback (PC -> Router).");
   });
 
-  for (const btnId of ["btn-copy-primary", "btn-copy-secondary", "btn-copy-fallback"]) {
+  for (const btnId of ["btn-copy-primary", "btn-copy-secondary", "btn-copy-fallback", "btn-copy-login-mac"]) {
     $(btnId)?.addEventListener("click", async (e) => {
       const targetId = e.currentTarget.dataset.copyTarget;
       const txt = $(targetId)?.textContent || "";
@@ -1380,6 +1670,295 @@
       } catch (_) {}
     });
   }
+
+  // --- Light-dismiss fallback for all native <dialog closedby="any"> modals ---
+  if (!("closedBy" in HTMLDialogElement.prototype)) {
+    for (const dlg of document.querySelectorAll('dialog[closedby="any"]')) {
+      let pressedOutside = false;
+      const outside = (e) => {
+        const r = dlg.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      dlg.addEventListener("pointerdown", (e) => { pressedOutside = outside(e); });
+      dlg.addEventListener("pointerup", (e) => { if (pressedOutside && outside(e)) dlg.close(); });
+    }
+  }
+  for (const dlg of document.querySelectorAll("dialog")) {
+    dlg.addEventListener("close", () => { dlg.returnValue = ""; });
+  }
+
+  // --- Confirm Dialog, Access Control (Kick / Ban / Unban / DNS Block) & Router Login ---
+  let pendingConfirmFn = null;
+  function showConfirmDialog(title, body, confirmLabel, onConfirm) {
+    const dlg = $("confirm-action-dialog");
+    if (!dlg) return;
+    if ($("confirm-action-title")) $("confirm-action-title").textContent = title;
+    if ($("confirm-action-body")) $("confirm-action-body").textContent = body;
+    const btn = $("btn-confirm-proceed");
+    if (btn) btn.textContent = confirmLabel || "Confirm";
+    pendingConfirmFn = onConfirm;
+    if (!dlg.open) dlg.showModal();
+  }
+
+  $("btn-confirm-proceed")?.addEventListener("click", async () => {
+    const dlg = $("confirm-action-dialog");
+    const fn = pendingConfirmFn;
+    pendingConfirmFn = null;
+    if (dlg?.open) dlg.close("confirm");
+    if (fn) await fn();
+  });
+
+  function updateDetailAccessBar(dev) {
+    const bar = $("detail-access-bar");
+    if (!bar) return;
+    if (!dev || dev.is_this_pc) {
+      bar.classList.add("hidden");
+      return;
+    }
+    bar.classList.remove("hidden");
+    const ac = latestState?.access_control || {};
+    const canBan = Boolean(ac.router_ban_supported);
+    const nativeKick = Boolean(ac.native_kick_supported);
+
+    const dnsBtn = $("btn-dev-dns-block");
+    if (dnsBtn) {
+      dnsBtn.textContent = dev.dns_blocked ? "Unblock DNS" : "DNS Block";
+      dnsBtn.className = `btn btn-sm ${dev.dns_blocked ? "btn-secondary" : "btn-danger"}`;
+    }
+    const kickBtn = $("btn-dev-kick");
+    if (kickBtn) {
+      kickBtn.classList.toggle("hidden", !canBan);
+      kickBtn.disabled = Boolean(dev.router_banned || dev.is_kicking);
+      kickBtn.textContent = dev.is_kicking
+        ? (nativeKick ? "Kicking..." : "Pausing...")
+        : (nativeKick ? "Kick from Wi-Fi" : "Pause (1m)");
+    }
+    const banBtn = $("btn-dev-ban");
+    if (banBtn) {
+      if (!canBan) {
+        banBtn.textContent = "Open Router to Block";
+        banBtn.className = "btn btn-secondary btn-sm";
+      } else if (dev.router_banned) {
+        banBtn.textContent = nativeKick ? "Unban from Wi-Fi" : "Unblock Internet";
+        banBtn.className = "btn btn-secondary btn-sm";
+      } else {
+        banBtn.textContent = nativeKick ? "Ban from Wi-Fi" : "Block Internet";
+        banBtn.className = "btn btn-danger btn-sm";
+      }
+    }
+  }
+
+  async function callAccessEndpoint(mac, action, bodyObj = {}) {
+    try {
+      const res = await fetch(`${apiPrefix()}/devices/${encodeURIComponent(mac)}/${action}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(bodyObj),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        window.alert(data.error || data.detail || `Action '${action}' failed.`);
+      }
+    } catch (err) {
+      window.alert(`Action failed: ${err}`);
+    }
+  }
+
+  function renderBlockedPanel(state) {
+    const panel = $("blocked-panel");
+    const list = $("blocked-list");
+    if (!panel || !list) return;
+    const ac = state?.access_control || {};
+    const banned = ac.router_banned || [];
+    const dnsBlocked = ac.dns_blocked || [];
+    if (banned.length === 0 && dnsBlocked.length === 0) {
+      panel.classList.add("hidden");
+      list.innerHTML = "";
+      return;
+    }
+    panel.classList.remove("hidden");
+    list.innerHTML = "";
+    const devMap = new Map((state.devices || []).map((d) => [d.mac, d]));
+
+    for (const item of banned) {
+      const rawDev = devMap.get(item.mac);
+      const disp = rawDev ? maskDevice(rawDev).display_name : (item.name || item.mac);
+      const macDisp = rawDev ? (maskDevice(rawDev).mac_display || item.mac) : item.mac;
+      const row = document.createElement("div");
+      row.className = "blocked-item";
+      row.innerHTML = `
+        <div>
+          <strong>${esc(disp)}</strong> <span class="mono muted">${esc(macDisp)}</span>
+          <span class="badge badge-danger">Router Blocked</span>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm">Unblock</button>
+      `;
+      row.querySelector("button").addEventListener("click", () => callAccessEndpoint(item.mac, "unban"));
+      list.appendChild(row);
+    }
+
+    for (const item of dnsBlocked) {
+      const rawDev = devMap.get(item.mac);
+      const disp = rawDev ? maskDevice(rawDev).display_name : (item.display_name || item.mac);
+      const macDisp = rawDev ? (maskDevice(rawDev).mac_display || item.mac) : item.mac;
+      const row = document.createElement("div");
+      row.className = "blocked-item";
+      row.innerHTML = `
+        <div>
+          <strong>${esc(disp)}</strong> <span class="mono muted">${esc(macDisp)}</span>
+          <span class="badge badge-danger">DNS Blocked</span>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm">Unblock DNS</button>
+      `;
+      row.querySelector("button").addEventListener("click", () => callAccessEndpoint(item.mac, "dns-block", { blocked: false }));
+      list.appendChild(row);
+    }
+  }
+
+  function openRouterLoginModal(macHint = "") {
+    const dlg = $("router-login-dialog");
+    if (!dlg) return;
+    const hostIn = $("rlog-host");
+    if (hostIn && latestState?.router_info?.host) hostIn.value = latestState.router_info.host;
+    const fb = $("router-login-feedback");
+    if (fb) { fb.classList.add("hidden"); fb.textContent = ""; }
+    const macBox = $("router-login-mac-hint");
+    const macVal = $("router-login-mac-val");
+    if (macBox && macVal) {
+      if (macHint) {
+        macVal.textContent = macHint;
+        macBox.classList.remove("hidden");
+      } else {
+        macBox.classList.add("hidden");
+      }
+    }
+    if (!dlg.open) dlg.showModal();
+  }
+
+  $("btn-router-login")?.addEventListener("click", () => openRouterLoginModal(""));
+
+  $("btn-dev-dns-block")?.addEventListener("click", () => {
+    const dev = latestState?.devices?.find((d) => d.mac === selectedMac);
+    if (!dev || dev.is_this_pc) return;
+    if (dev.dns_blocked) {
+      callAccessEndpoint(dev.mac, "dns-block", { blocked: false });
+      return;
+    }
+    const disp = maskDevice(dev).display_name;
+    const msg = dev.dns_state === "bypassed"
+      ? `Warning: ${disp} is currently using Encrypted DNS or Private Relay, so DNS blocking will have no effect unless you turn off Private Relay / Encrypted DNS on that device (or use Block Internet instead). Proceed anyway?`
+      : `Sinkhole all new DNS lookups from ${disp} to 0.0.0.0? Existing open connections stay active until closed or refreshed.`;
+    showConfirmDialog(
+      "DNS Block Device",
+      msg,
+      "Block DNS",
+      () => callAccessEndpoint(dev.mac, "dns-block", { blocked: true })
+    );
+  });
+
+  $("btn-dev-kick")?.addEventListener("click", () => {
+    const dev = latestState?.devices?.find((d) => d.mac === selectedMac);
+    if (!dev || dev.is_this_pc) return;
+    const nativeKick = Boolean(latestState?.access_control?.native_kick_supported);
+    const disp = maskDevice(dev).display_name;
+    const macDisp = maskDevice(dev).mac_display || dev.mac;
+    if (nativeKick) {
+      showConfirmDialog(
+        "Kick Device from Wi-Fi",
+        `Deauthenticate ${disp} (${macDisp}) from Wi-Fi right now?`,
+        "Kick Now",
+        () => callAccessEndpoint(dev.mac, "kick", { duration_sec: 15 })
+      );
+      return;
+    }
+    showConfirmDialog(
+      "Pause Internet (1m)",
+      `Block internet access on your router for ${disp} (${macDisp}) for 60 seconds, then automatically unblock it? (It stays connected to Wi-Fi without internet.)`,
+      "Pause (1m)",
+      () => callAccessEndpoint(dev.mac, "kick", { duration_sec: 60 })
+    );
+  });
+
+  $("btn-dev-ban")?.addEventListener("click", () => {
+    const dev = latestState?.devices?.find((d) => d.mac === selectedMac);
+    if (!dev || dev.is_this_pc) return;
+    const canBan = Boolean(latestState?.access_control?.router_ban_supported);
+    if (!canBan) {
+      try { navigator.clipboard?.writeText(dev.mac); } catch (_) {}
+      openRouterLoginModal(dev.mac);
+      return;
+    }
+    if (dev.router_banned) {
+      callAccessEndpoint(dev.mac, "unban");
+      return;
+    }
+    const nativeKick = Boolean(latestState?.access_control?.native_kick_supported);
+    const disp = maskDevice(dev).display_name;
+    const macDisp = maskDevice(dev).mac_display || dev.mac;
+    showConfirmDialog(
+      nativeKick ? "Ban Device from Wi-Fi" : "Block Device Internet",
+      nativeKick
+        ? `Add ${disp} (${macDisp}) to your router's Access Control Blacklist until you manually unban it?`
+        : `Block internet access on your router for ${disp} (${macDisp}) until you manually unblock it?`,
+      nativeKick ? "Ban Device" : "Block Internet",
+      () => callAccessEndpoint(dev.mac, "ban")
+    );
+  });
+
+  $("rlog-brand")?.addEventListener("change", (e) => {
+    const userIn = $("rlog-user");
+    if (!userIn) return;
+    if (e.target.value === "openwrt" && userIn.value === "admin") {
+      userIn.value = "root";
+    } else if (e.target.value !== "openwrt" && userIn.value === "root") {
+      userIn.value = "admin";
+    }
+  });
+
+  $("router-login-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fb = $("router-login-feedback");
+    const btn = $("btn-rlog-submit");
+    if (btn) btn.disabled = true;
+    if (fb) {
+      fb.textContent = "Signing in to router...";
+      fb.className = "setup-feedback";
+      fb.classList.remove("hidden");
+    }
+    try {
+      const res = await fetch("/api/router/connect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          router_mode: $("rlog-brand")?.value || "auto",
+          router_host: $("rlog-host")?.value || "auto",
+          router_user: $("rlog-user")?.value || "admin",
+          router_pass: $("rlog-pass")?.value || "",
+        }),
+      });
+      const data = await res.json();
+      if (fb) {
+        fb.textContent = data.message || data.error || "Done.";
+        fb.className = `setup-feedback${data.ok ? "" : " is-error"}`;
+        fb.classList.remove("hidden");
+      }
+      if (data.ok && $("rlog-pass")) $("rlog-pass").value = "";
+    } catch (_) {
+      if (fb) {
+        fb.textContent = "Failed to connect to router.";
+        fb.className = "setup-feedback is-error";
+        fb.classList.remove("hidden");
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  $("btn-open-router-window")?.addEventListener("click", async () => {
+    try {
+      await fetch("/api/router/open-admin", { method: "POST" });
+    } catch (_) {}
+  });
 
   $("wiz-router-host")?.addEventListener("input", (e) => {
     e.currentTarget.dataset.edited = "1";
@@ -1418,6 +1997,7 @@
   });
   ro.observe($("chart-bw").parentElement);
   ro.observe($("chart-rtt").parentElement);
+  if ($("chart-device")?.parentElement) ro.observe($("chart-device").parentElement);
 
   function connectWS() {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";

@@ -42,7 +42,7 @@ def _ensure_elevated(args: argparse.Namespace) -> None:
         if rc > 32:
             sys.exit(0)
 
-    if sys.platform == "darwin" and IS_FROZEN:
+    if sys.platform == "darwin" and args.elevate:
         # Relaunch the packaged macOS binary via Apple's native Touch ID / password dialog
         exe = sys.executable.replace('"', '\\"')
         pass_args = " ".join(f'"{a}"' for a in sys.argv[1:] if a != "--no-elevate")
@@ -78,6 +78,21 @@ def main() -> None:
         access_log=False,
     )
     uv_server = uvicorn.Server(config)
+
+    def _open_router_window(url: str) -> bool:
+        try:
+            webview.create_window(
+                "Router Admin Login",
+                url,
+                width=1100,
+                height=760,
+                min_size=(800, 560),
+            )
+            return True
+        except Exception:
+            return False
+
+    srv.set_router_window_opener(_open_router_window)
 
     t = threading.Thread(target=uv_server.run, name="wifipulse-uvicorn", daemon=True)
     t.start()

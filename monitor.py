@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import statistics
+import threading
 import time
 from collections import deque
 from dataclasses import asdict
@@ -181,6 +183,13 @@ class NetworkMonitor:
         self._dev_site_session: dict[str, dict[str, dict[str, Any]]] = {}
         self._local_conns_cache: list[dict[str, Any]] = []
         self._local_conns_poll_counter: int = 0
+        self._dns_blocked: dict[str, dict[str, Any]] = {
+            row["mac"]: row for row in self.db.get_dns_blocked_devices()
+        }
+        self._router_banned: dict[str, dict[str, Any]] = {}
+        self._last_ban_poll: float = 0.0
+        self._kick_timers: dict[str, threading.Timer] = {}
+        self._kicking_until: dict[str, float] = {}
 
         # Seed recent DNS queries for activity inference across restarts
         for row in self.db.get_recent_visits_for_seed(minutes=5):
@@ -379,6 +388,126 @@ class NetworkMonitor:
             self._router_dhcp_dns_raw = actual
         info = self._dhcp_dns_info()
         return {"ok": ok, "reserved": reserved, "error": err, **info}
+
+    def set_router(self, new_router: RouterAdapter) -> None:
+        """Hot-swap the active router adapter (e.g. Universal Mode -> TP-Link Mode)."""
+        old = self.router
+        self.router = new_router
+        self._last_ban_poll = 0.0
+        self._router_banned = {}
+        try:
+            old.logout()
+        except Exception:
+            pass
+
+    def _sync_dns_blocked_ips(self) -> None:
+        local_ip = self._devices.get(self._local_mac, {}).get("ip", "") if self._local_mac else ""
+        blocked_ips: set[str] = set()
+        for mac, info in self._dns_blocked.items():
+            if mac == self._local_mac:
+                continue
+            dev = self._devices.get(mac)
+            ip = (dev.get("ip") if dev else None) or info.get("ip", "")
+            if ip and ip != local_ip and ip != self.router.host and ip != "127.0.0.1":
+                blocked_ips.add(ip)
+        self.dns_server.set_blocked_ips(blocked_ips)
+
+    def _validate_target_mac(self, mac: str) -> tuple[str, str | None]:
+        clean = mac.replace("-", ":").upper().strip()
+        if not re.match(r"^(?:[0-9A-F]{2}:){5}[0-9A-F]{2}$", clean):
+            return clean, "Invalid MAC address"
+        if self._local_mac and clean == self._local_mac.upper():
+            return clean, "Cannot block or kick This PC"
+        return clean, None
+
+    def set_dns_block(self, mac: str, blocked: bool) -> dict[str, Any]:
+        clean_mac, err = self._validate_target_mac(mac)
+        if err:
+            return {"ok": False, "error": err}
+        dev = self._devices.get(clean_mac, {})
+        ip = str(dev.get("ip") or "")
+        name = str(dev.get("nickname") or dev.get("hostname") or clean_mac)
+        self.db.set_dns_blocked(clean_mac, ip, name, blocked)
+        if blocked:
+            self._dns_blocked[clean_mac] = {
+                "mac": clean_mac,
+                "ip": ip,
+                "display_name": name,
+                "dns_blocked": 1,
+                "updated_at": time.time(),
+            }
+        else:
+            self._dns_blocked.pop(clean_mac, None)
+        self._sync_dns_blocked_ips()
+        return {"ok": True, "mac": clean_mac, "dns_blocked": blocked}
+
+    def _cancel_kick_timer(self, mac: str) -> None:
+        t = self._kick_timers.pop(mac, None)
+        if t is not None:
+            t.cancel()
+        self._kicking_until.pop(mac, None)
+
+    def ban_device(self, mac: str) -> dict[str, Any]:
+        clean_mac, err = self._validate_target_mac(mac)
+        if err:
+            return {"ok": False, "error": err}
+        self._cancel_kick_timer(clean_mac)
+        if not self.router.capabilities.access_control:
+            return {"ok": False, "error": "Router MAC blocking is not supported in Universal LAN Mode"}
+        dev = self._devices.get(clean_mac, {})
+        name = str(dev.get("nickname") or dev.get("hostname") or "Device")
+        res = self.router.ban_device(clean_mac, name=name)
+        if res.get("ok"):
+            self._router_banned[clean_mac] = {"mac": clean_mac, "name": name}
+            self._last_ban_poll = time.time()
+        return res
+
+    def unban_device(self, mac: str) -> dict[str, Any]:
+        clean_mac = mac.replace("-", ":").upper().strip()
+        self._cancel_kick_timer(clean_mac)
+        if not self.router.capabilities.access_control:
+            return {"ok": False, "error": "Router MAC blocking is not supported in Universal LAN Mode"}
+        res = self.router.unban_device(clean_mac)
+        if res.get("ok"):
+            self._router_banned.pop(clean_mac, None)
+            self._last_ban_poll = time.time()
+        return res
+
+    def kick_device(self, mac: str, duration_sec: int = 60) -> dict[str, Any]:
+        clean_mac, err = self._validate_target_mac(mac)
+        if err:
+            return {"ok": False, "error": err}
+        if not self.router.capabilities.access_control:
+            return {"ok": False, "error": "Router kick is not supported in Universal LAN Mode"}
+        native_res = self.router.kick_device_native(clean_mac)
+        if native_res is not None:
+            if native_res.get("ok"):
+                self._kicking_until[clean_mac] = time.time() + float(native_res.get("kicking_sec") or 5)
+            return native_res
+        dur = max(5, min(300, int(duration_sec)))
+        self._cancel_kick_timer(clean_mac)
+        dev = self._devices.get(clean_mac, {})
+        name = str(dev.get("nickname") or dev.get("hostname") or "Device")
+        res = self.router.ban_device(clean_mac, name=name)
+        if not res.get("ok"):
+            return res
+        self._router_banned[clean_mac] = {"mac": clean_mac, "name": name}
+        self._kicking_until[clean_mac] = time.time() + dur
+
+        def _auto_unban() -> None:
+            self._kick_timers.pop(clean_mac, None)
+            self._kicking_until.pop(clean_mac, None)
+            try:
+                self.router.unban_device(clean_mac)
+                self._router_banned.pop(clean_mac, None)
+            except Exception:
+                pass
+
+        timer = threading.Timer(float(dur), _auto_unban)
+        timer.daemon = True
+        self._kick_timers[clean_mac] = timer
+        timer.start()
+        return {"ok": True, "mac": clean_mac, "kicking_sec": dur}
 
     def get_device_activity(self, mac: str) -> dict[str, Any]:
         clean_mac = mac.replace("-", ":").upper().strip()
@@ -929,6 +1058,9 @@ class NetworkMonitor:
                 "router_assoc_dl_pkts": dev["router_assoc_dl_pkts"],
                 "router_assoc_ul_pkts": dev["router_assoc_ul_pkts"],
                 "accuracy": accuracy,
+                "dns_blocked": mac in self._dns_blocked,
+                "router_banned": mac in self._router_banned,
+                "is_kicking": self._kicking_until.get(mac, 0.0) > now,
             })
 
         # Mark offline devices
@@ -962,6 +1094,9 @@ class NetworkMonitor:
                     "router_assoc_dl_pkts": dev.get("router_assoc_dl_pkts", 0),
                     "router_assoc_ul_pkts": dev.get("router_assoc_ul_pkts", 0),
                     "accuracy": "offline",
+                    "dns_blocked": mac in self._dns_blocked,
+                    "router_banned": mac in self._router_banned,
+                    "is_kicking": self._kicking_until.get(mac, 0.0) > now,
                 })
 
         self.db.upsert_devices(upsert_rows)
@@ -1215,6 +1350,14 @@ class NetworkMonitor:
         gw_jitter = round(statistics.pstdev(self._gw_rtt_window), 1) if len(self._gw_rtt_window) >= 3 else 0.0
         wan_jitter = round(statistics.pstdev(self._wan_rtt_window), 1) if len(self._wan_rtt_window) >= 3 else 0.0
 
+        self._sync_dns_blocked_ips()
+        if self.router.capabilities.access_control and (now - self._last_ban_poll >= 15.0):
+            self._last_ban_poll = now
+            try:
+                self._router_banned = {b["mac"]: b for b in self.router.get_banned_devices()}
+            except Exception:
+                pass
+
         dns_st = self.dns_server.status()
         dns_st["upstreams"] = list(self.dns_server.upstreams)
         dns_st["router_dhcp_dns"] = self._dhcp_dns_info()
@@ -1225,6 +1368,13 @@ class NetworkMonitor:
             "paused": self._paused,
             "devices": devices_out,
             "dns_status": dns_st,
+            "access_control": {
+                "router_ban_supported": self.router.capabilities.access_control,
+                "native_kick_supported": self.router.capabilities.native_kick,
+                "dns_block_supported": True,
+                "router_banned": list(self._router_banned.values()),
+                "dns_blocked": list(self._dns_blocked.values()),
+            },
             "summary": {
                 "online_count": len(online_devs),
                 "total_known": len(devices_out),

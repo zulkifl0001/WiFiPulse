@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>WiFi Pulse - Live Router &amp; Network Monitor</title>
-  <link rel="stylesheet" href="/static/styles.css?v=6">
+  <link rel="stylesheet" href="/static/styles.css?v=10">
 </head>
 <body>
   <header class="topbar">
@@ -21,6 +21,9 @@
     <div class="toolbar">
       <button type="button" class="btn btn-secondary" id="btn-setup-wizard" title="Run first-time network and DNS setup checks">
         Setup Wizard <span class="setup-dot hidden" id="setup-dot" aria-hidden="true"></span>
+      </button>
+      <button type="button" class="btn btn-secondary" id="btn-router-login" title="Sign in to your router or open Router Admin directly">
+        Router Login
       </button>
       <button type="button" class="btn btn-secondary" id="btn-privacy" aria-pressed="false" title="Anonymize device names, MACs, SSIDs, and WAN IP for screenshots">
         Privacy Blur: OFF
@@ -98,12 +101,35 @@
         </div>
         <div class="canvas-wrap">
           <canvas id="chart-bw"></canvas>
+          <div class="chart-tooltip hidden" id="tip-bw" aria-hidden="true"></div>
         </div>
       </article>
 
       <article class="panel">
         <div class="panel-head">
-          <h2>Fluctuation X-Ray (Latency ms &amp; Link)</h2>
+          <div class="panel-title-row">
+            <h2>Fluctuation X-Ray (Latency ms &amp; Link)</h2>
+            <button
+              type="button"
+              class="help-circle-btn"
+              id="btn-xray-help"
+              interestfor="xray-tooltip"
+              commandfor="xray-info-dialog"
+              command="show-modal"
+              aria-label="Learn about Fluctuation X-Ray latency chart"
+              aria-describedby="xray-tooltip"
+            >?</button>
+            <div id="xray-tooltip" popover="hint" role="tooltip" class="hint-tooltip">
+              <strong>What is Fluctuation X-Ray?</strong>
+              <p>Pings your <strong>Router (Gateway)</strong> and the <strong>Internet (1.1.1.1)</strong> every 2s in milliseconds (ms) so you can see where lag comes from:</p>
+              <ul>
+                <li><strong>Both lines spike:</strong> Local Wi-Fi interference, weak signal, or router overload.</li>
+                <li><strong>Only Internet spikes:</strong> ISP congestion or bufferbloat from heavy traffic (your Wi-Fi is fine).</li>
+                <li><strong>Both flat &amp; low:</strong> Healthy, responsive connection.</li>
+              </ul>
+              <p class="hint-tooltip-foot">Click <strong>?</strong> for the full ms latency guide.</p>
+            </div>
+          </div>
           <div class="legend">
             <span class="leg-item"><i class="swatch swatch-gw"></i>Gateway (Router)</span>
             <span class="leg-item"><i class="swatch swatch-wan"></i>Internet (1.1.1.1)</span>
@@ -111,6 +137,7 @@
         </div>
         <div class="canvas-wrap">
           <canvas id="chart-rtt"></canvas>
+          <div class="chart-tooltip hidden" id="tip-rtt" aria-hidden="true"></div>
         </div>
       </article>
     </section>
@@ -203,12 +230,18 @@
             <p class="panel-sub" id="detail-sub"></p>
           </div>
           <div class="toolbar">
+            <div class="detail-access-bar hidden" id="detail-access-bar">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-dev-dns-block">DNS Block</button>
+              <button type="button" class="btn btn-danger btn-sm hidden" id="btn-dev-kick">Pause (1m)</button>
+              <button type="button" class="btn btn-danger btn-sm" id="btn-dev-ban">Block Internet</button>
+            </div>
             <button type="button" class="btn btn-sm" id="btn-view-history">View Full History →</button>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-close-detail">Close</button>
           </div>
         </div>
         <div class="canvas-wrap canvas-wrap-sm">
           <canvas id="chart-device"></canvas>
+          <div class="chart-tooltip hidden" id="tip-device" aria-hidden="true"></div>
         </div>
         <div class="detail-timelines">
           <div class="timeline-block">
@@ -274,6 +307,17 @@
           </div>
         </div>
       </div>
+    </section>
+
+    <!-- Blocked & Banned Devices -->
+    <section class="panel hidden" id="blocked-panel" aria-label="Blocked and banned devices">
+      <div class="panel-head">
+        <div>
+          <h2>Blocked &amp; Banned Devices</h2>
+          <p class="panel-sub">Devices currently banned on your router or blocked by local DNS.</p>
+        </div>
+      </div>
+      <div class="blocked-list" id="blocked-list"></div>
     </section>
 
     <!-- Websites, Servers & Live DNS Feed -->
@@ -468,6 +512,12 @@
               <option value="auto">Auto (recommended)</option>
               <option value="generic">Generic LAN (no password)</option>
               <option value="tplink">TP-Link Archer VR300</option>
+              <option value="asuswrt">ASUS / AsusWRT (Beta)</option>
+              <option value="openwrt">OpenWrt / GL.iNet (Beta)</option>
+              <option value="netgear">NETGEAR Nighthawk / Orbi (Beta)</option>
+              <option value="unifi">Ubiquiti UniFi (Beta)</option>
+              <option value="fritzbox">AVM FRITZ!Box (Beta)</option>
+              <option value="mikrotik">MikroTik RouterOS v7 (Beta)</option>
             </select>
           </label>
           <label>
@@ -502,6 +552,144 @@
     </div>
   </dialog>
 
-  <script src="/static/app.js?v=6"></script>
+  <dialog id="confirm-action-dialog" class="setup-dialog confirm-dialog" closedby="any" aria-labelledby="confirm-action-title">
+    <div class="setup-dialog-head">
+      <h1 id="confirm-action-title">Confirm Device Action</h1>
+    </div>
+    <p class="setup-step-desc" id="confirm-action-body"></p>
+    <div class="setup-footer-btns" style="justify-content: flex-end;">
+      <form method="dialog">
+        <button type="submit" value="cancel" class="btn btn-secondary" autofocus>Cancel</button>
+      </form>
+      <button type="button" class="btn btn-danger" id="btn-confirm-proceed">Confirm</button>
+    </div>
+  </dialog>
+
+  <dialog id="router-login-dialog" class="setup-dialog confirm-dialog" closedby="any" aria-labelledby="router-login-title">
+    <div class="setup-dialog-head">
+      <div>
+        <h1 id="router-login-title">Router Admin Login</h1>
+        <p class="panel-sub">Sign in directly to unlock router controls or open your router's admin page in a window.</p>
+      </div>
+      <form method="dialog">
+        <button type="submit" class="btn btn-secondary" aria-label="Close router login dialog">Close</button>
+      </form>
+    </div>
+
+    <div class="setup-feedback hidden" id="router-login-feedback" aria-live="polite"></div>
+    <div class="setup-copy-row hidden" id="router-login-mac-hint">
+      <span class="muted">Device MAC to block:</span>
+      <code class="mono" id="router-login-mac-val">--</code>
+      <button type="button" class="btn btn-secondary btn-xs" id="btn-copy-login-mac" data-copy-target="router-login-mac-val">Copy MAC</button>
+    </div>
+
+    <form id="router-login-form" class="setup-form-grid">
+      <label>
+        <span class="muted">Router Brand</span>
+        <select id="rlog-brand" class="select-input">
+          <option value="auto">Auto-Detect Router Brand</option>
+          <option value="tplink">TP-Link Archer VR300 / Classic</option>
+          <option value="asuswrt">ASUS / AsusWRT &amp; Merlin (Beta)</option>
+          <option value="openwrt">OpenWrt / GL.iNet (Beta)</option>
+          <option value="netgear">NETGEAR Nighthawk / Orbi (Beta)</option>
+          <option value="unifi">Ubiquiti UniFi (Beta)</option>
+          <option value="fritzbox">AVM FRITZ!Box (Beta)</option>
+          <option value="mikrotik">MikroTik RouterOS v7 (Beta)</option>
+        </select>
+      </label>
+      <label>
+        <span class="muted">Router IP</span>
+        <input type="text" id="rlog-host" class="search-input" value="192.168.1.1" required>
+      </label>
+      <label>
+        <span class="muted">Username</span>
+        <input type="text" id="rlog-user" class="search-input" value="admin" autocomplete="username">
+      </label>
+      <label>
+        <span class="muted">Admin Password</span>
+        <input type="password" id="rlog-pass" class="search-input" placeholder="Router admin password" autocomplete="current-password" required autofocus>
+      </label>
+      <div class="setup-form-submit">
+        <button type="submit" class="btn btn-primary" id="btn-rlog-submit">Sign In &amp; Unlock Controls</button>
+      </div>
+    </form>
+
+    <div class="setup-footer">
+      <span class="muted">Works for any router brand:</span>
+      <button type="button" class="btn btn-secondary" id="btn-open-router-window">Open Router Admin Window Directly</button>
+    </div>
+  </dialog>
+
+  <dialog id="xray-info-dialog" class="setup-dialog info-dialog" closedby="any" aria-labelledby="xray-info-title">
+    <div class="setup-dialog-head">
+      <div>
+        <h1 id="xray-info-title">Understanding Fluctuation X-Ray (Latency in ms)</h1>
+        <p class="panel-sub">How to read router vs. internet latency spikes and pinpoint the cause of lag.</p>
+      </div>
+      <form method="dialog">
+        <button type="submit" class="btn btn-secondary" aria-label="Close Fluctuation X-Ray guide">Close</button>
+      </form>
+    </div>
+
+    <div class="setup-steps">
+      <section class="setup-step">
+        <div class="setup-step-head">
+          <h2>1. What It Measures (Every 2 Seconds)</h2>
+        </div>
+        <p class="setup-step-desc">
+          Latency is the round-trip ping time measured in <strong>milliseconds (ms)</strong>. Lower is faster and smoother. WiFi Pulse tests two hops at the same time so you can separate home Wi-Fi issues from internet provider issues:
+        </p>
+        <ul class="xray-range-list">
+          <li><strong>Green line - Gateway (Router):</strong> Ping from this computer to your Wi-Fi router. Shows local Wi-Fi or Ethernet health.</li>
+          <li><strong>Amber line - Internet (1.1.1.1):</strong> Ping from this computer through your router to Cloudflare on the internet. Shows combined router + ISP health.</li>
+        </ul>
+      </section>
+
+      <section class="setup-step">
+        <div class="setup-step-head">
+          <h2>2. What to Look For (3-Second Diagnosis)</h2>
+        </div>
+        <ul class="xray-range-list">
+          <li><strong>Both Green and Amber spike together:</strong> The slowdown is inside your home (Wi-Fi interference, walls/distance, weak signal, or an overloaded router).</li>
+          <li><strong>Green stays flat (&lt; 5 ms), only Amber spikes:</strong> Your home Wi-Fi is fine. The delay is on your ISP line or caused by <strong>bufferbloat</strong> (another device maxing out download or upload). Hover over the spike to compare the exact timestamp on the <strong>House Bandwidth</strong> chart.</li>
+          <li><strong>Missing gaps in a line:</strong> Packet loss (no reply arrived for that 2-second probe).</li>
+          <li><strong>Jagged up-and-down line (jitter):</strong> Even a modest average feels laggy in games and video calls when ms swings rapidly between low and high values.</li>
+        </ul>
+      </section>
+
+      <section class="setup-step">
+        <div class="setup-step-head">
+          <h2>3. Latency (ms) Reference Guide</h2>
+        </div>
+        <div class="xray-scale-grid">
+          <div class="xray-scale-card">
+            <h3>Gateway (Router)</h3>
+            <ul class="xray-range-list">
+              <li><strong>&lt; 5 ms:</strong> Excellent (Ethernet or strong Wi-Fi)</li>
+              <li><strong>5 - 20 ms:</strong> Normal Wi-Fi</li>
+              <li><strong>&gt; 30 ms:</strong> Wi-Fi congestion or weak signal</li>
+            </ul>
+          </div>
+          <div class="xray-scale-card">
+            <h3>Internet (1.1.1.1)</h3>
+            <ul class="xray-range-list">
+              <li><strong>&lt; 30 ms:</strong> Great (snappy gaming &amp; calls)</li>
+              <li><strong>30 - 80 ms:</strong> Good (smooth streaming &amp; browsing)</li>
+              <li><strong>80 - 150 ms:</strong> Noticeable lag</li>
+              <li><strong>&gt; 150 ms:</strong> Heavy lag or ISP congestion</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <div class="setup-footer" style="justify-content: flex-end;">
+      <form method="dialog">
+        <button type="submit" class="btn btn-primary">Got it</button>
+      </form>
+    </div>
+  </dialog>
+
+  <script src="/static/app.js?v=10"></script>
 </body>
 </html>

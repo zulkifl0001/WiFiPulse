@@ -231,6 +231,9 @@ class DemoMonitor:
         self._rng = random.Random(42)
         self._dns_mode = "fallback"
         self._traffic_monitor_enabled = True
+        self._dns_blocked: dict[str, dict[str, Any]] = {}
+        self._router_banned: dict[str, dict[str, Any]] = {}
+        self._kicking_until: dict[str, float] = {}
 
         self._devices: dict[str, dict[str, Any]] = {}
         self._device_history: dict[str, deque[dict[str, Any]]] = {}
@@ -414,6 +417,9 @@ class DemoMonitor:
                 "dns_state": d["dns_state"],
                 "dns_hint": d["dns_hint"],
                 "activity": act,
+                "dns_blocked": d["mac"] in self._dns_blocked,
+                "router_banned": d["mac"] in self._router_banned,
+                "is_kicking": self._kicking_until.get(d["mac"], 0.0) > now,
             })
 
         devices_out.sort(key=lambda x: (not x["is_online"], -(x["dl_bps"] + x["ul_bps"]), x["display_name"].lower()))
@@ -439,6 +445,8 @@ class DemoMonitor:
                 "port": 53,
                 "total_queries": 1420 + self._tick * 3,
                 "canary_blocks": 18,
+                "blocked_queries": len(self._dns_blocked) * 4,
+                "blocked_ip_count": len(self._dns_blocked),
                 "lan_client_count": 5,
                 "lan_clients": ["192.168.1.101", "192.168.1.102", "192.168.1.103", "192.168.1.104", "192.168.1.105"],
                 "cached_ips": 312,
@@ -453,6 +461,13 @@ class DemoMonitor:
                     "secondary_is_public_doh": False,
                     "mode": self._dns_mode,
                 },
+            },
+            "access_control": {
+                "router_ban_supported": True,
+                "native_kick_supported": False,
+                "dns_block_supported": True,
+                "router_banned": list(self._router_banned.values()),
+                "dns_blocked": list(self._dns_blocked.values()),
             },
             "summary": {
                 "online_count": len(online_devs),
@@ -755,6 +770,61 @@ class DemoMonitor:
             self._dns_mode = mode if mode in ("fallback", "strict", "default") else "default"
         self._latest_state = self._build_state(time.time())
         return {"ok": True, "reserved": True, "error": None, **self._latest_state["dns_status"]["router_dhcp_dns"]}
+
+    def set_dns_block(self, mac: str, blocked: bool) -> dict[str, Any]:
+        clean = mac.replace("-", ":").upper().strip()
+        dev = self._devices.get(clean)
+        if not dev:
+            return {"ok": False, "error": "Device not found"}
+        if dev.get("is_this_pc"):
+            return {"ok": False, "error": "Cannot block or kick This PC"}
+        name = dev.get("nickname") or dev.get("hostname") or clean
+        if blocked:
+            self._dns_blocked[clean] = {"mac": clean, "ip": dev.get("ip", ""), "display_name": name}
+        else:
+            self._dns_blocked.pop(clean, None)
+        return {"ok": True, "mac": clean, "dns_blocked": blocked}
+
+    def ban_device(self, mac: str) -> dict[str, Any]:
+        clean = mac.replace("-", ":").upper().strip()
+        dev = self._devices.get(clean)
+        if not dev:
+            return {"ok": False, "error": "Device not found"}
+        if dev.get("is_this_pc"):
+            return {"ok": False, "error": "Cannot block or kick This PC"}
+        name = dev.get("nickname") or dev.get("hostname") or clean
+        self._kicking_until.pop(clean, None)
+        self._router_banned[clean] = {"mac": clean, "name": name}
+        dev["is_online"] = False
+        return {"ok": True, "mac": clean}
+
+    def unban_device(self, mac: str) -> dict[str, Any]:
+        clean = mac.replace("-", ":").upper().strip()
+        self._kicking_until.pop(clean, None)
+        self._router_banned.pop(clean, None)
+        if clean in self._devices:
+            self._devices[clean]["is_online"] = True
+        return {"ok": True, "mac": clean}
+
+    def kick_device(self, mac: str, duration_sec: int = 60) -> dict[str, Any]:
+        clean = mac.replace("-", ":").upper().strip()
+        dev = self._devices.get(clean)
+        if not dev:
+            return {"ok": False, "error": "Device not found"}
+        if dev.get("is_this_pc"):
+            return {"ok": False, "error": "Cannot block or kick This PC"}
+        dur = max(5, min(300, int(duration_sec)))
+        name = str(dev.get("nickname") or dev.get("hostname") or "Device")
+        self._router_banned[clean] = {"mac": clean, "name": name}
+        self._kicking_until[clean] = time.time() + dur
+        try:
+            asyncio.get_running_loop().call_later(
+                dur,
+                lambda: (self._kicking_until.pop(clean, None), self._router_banned.pop(clean, None)),
+            )
+        except RuntimeError:
+            pass
+        return {"ok": True, "mac": clean, "kicking_sec": dur}
 
     async def start(self) -> None:
         self._task = asyncio.create_task(self._loop())

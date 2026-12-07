@@ -29,7 +29,15 @@ jobs:
           path: WiFiPulse-Windows.zip
 
   build-macos:
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            arch_label: AppleSilicon
+          - runner: macos-15-intel
+            arch_label: Intel
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -41,13 +49,41 @@ jobs:
           pip install -r requirements.txt pyinstaller
       - name: Build WiFi Pulse macOS app
         run: pyinstaller --noconfirm wifipulse.spec
+      - name: Ad-hoc codesign app bundle
+        run: codesign --force --deep --sign - "dist/WiFi Pulse.app"
       - name: Create DMG
         run: |
           mkdir -p dmg_stage
           cp -R "dist/WiFi Pulse.app" dmg_stage/
           ln -s /Applications dmg_stage/Applications
-          hdiutil create -volname "WiFi Pulse" -srcfolder dmg_stage -ov -format UDZO WiFiPulse-macOS.dmg
+          hdiutil create -volname "WiFi Pulse" -srcfolder dmg_stage -ov -format UDZO "WiFiPulse-macOS-${{ matrix.arch_label }}.dmg"
       - uses: actions/upload-artifact@v4
         with:
-          name: WiFiPulse-macOS
-          path: WiFiPulse-macOS.dmg
+          name: WiFiPulse-macOS-${{ matrix.arch_label }}
+          path: WiFiPulse-macOS-${{ matrix.arch_label }}.dmg
+
+  publish-release:
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -la release-assets
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "WiFi Pulse $TAG" \
+              --notes "Desktop builds for macOS (Apple Silicon and Intel) and Windows."
+          fi

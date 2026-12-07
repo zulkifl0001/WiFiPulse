@@ -15,6 +15,7 @@ from typing import Any
 
 from config import ASSET_DIR, DATA_DIR, settings
 from local_telemetry import detect_default_gateway, get_local_nic_bytes, get_local_wifi_phy
+from routers.registry import VALID_ROUTER_MODES
 
 if sys.platform == "win32":
     import ctypes.wintypes as wintypes
@@ -730,8 +731,8 @@ def save_router_config(
 ) -> dict[str, Any]:
     """Validate and save router adapter settings to .env (never echoes router_pass)."""
     mode = router_mode.strip().lower()
-    if mode not in ("auto", "generic", "tplink"):
-        raise ValueError("router_mode must be 'auto', 'generic', or 'tplink'")
+    if mode not in VALID_ROUTER_MODES:
+        raise ValueError(f"Unsupported router_mode: {mode}")
 
     host = router_host.strip() or "auto"
     if host.lower() == "auto":

@@ -4,7 +4,51 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+import re
+import time
 from typing import Any
+
+
+def normalize_mac(mac: str) -> str:
+    """Validate and normalize a MAC address to uppercase AA:BB:CC:DD:EE:FF."""
+    clean = (mac or "").replace("-", ":").upper().strip()
+    if not re.match(r"^(?:[0-9A-F]{2}:){5}[0-9A-F]{2}$", clean):
+        raise ValueError(f"Invalid MAC address: {mac}")
+    if clean in ("00:00:00:00:00:00", "FF:FF:FF:FF:FF:FF"):
+        raise ValueError(f"Refusing reserved MAC: {mac}")
+    return clean
+
+
+def empty_poll_snapshot(
+    *,
+    model_name: str,
+    sw_version: str = "",
+    hosts: list[dict[str, str]] | None = None,
+    assoc_devs: list[dict[str, str]] | None = None,
+    stat_entries: list[dict[str, str]] | None = None,
+    dhcp_dns: str = "",
+    uptime: int = 0,
+) -> dict[str, Any]:
+    """Build a normalized poll() payload matching NetworkMonitor expectations."""
+    return {
+        "timestamp": time.time(),
+        "hosts": hosts or [],
+        "assoc_devs": assoc_devs or [],
+        "wlans": [],
+        "stat_cfg": {"enable": "1" if stat_entries else "0"},
+        "traffic_monitor_enabled": bool(stat_entries),
+        "dsl_cfg": [],
+        "wan_ppp": [],
+        "dsl_stats": {},
+        "device_info": {
+            "modelName": model_name,
+            "softwareVersion": sw_version,
+            "upTime": str(uptime),
+        },
+        "dhcp_cfg": {"DNSServers": dhcp_dns},
+        "if_sts": [],
+        "stat_entries": stat_entries or [],
+    }
 
 
 @dataclass(frozen=True)
@@ -15,6 +59,8 @@ class RouterCapabilities:
     traffic_monitor_toggle: bool = False
     dhcp_dns_control: bool = False
     radio_details: bool = False
+    access_control: bool = False
+    native_kick: bool = False
 
 
 class RouterAdapter(ABC):
@@ -28,6 +74,9 @@ class RouterAdapter(ABC):
     def poll(self) -> dict[str, Any]:
         """Return a normalized telemetry snapshot dict."""
 
+    def login(self) -> None:
+        return None
+
     def set_traffic_monitor(self, enabled: bool) -> bool:
         return False
 
@@ -36,6 +85,18 @@ class RouterAdapter(ABC):
 
     def ensure_dhcp_reservation(self, mac: str, ip: str) -> bool:
         return False
+
+    def get_banned_devices(self) -> list[dict[str, Any]]:
+        return []
+
+    def ban_device(self, mac: str, name: str = "") -> dict[str, Any]:
+        return {"ok": False, "error": "Router MAC blocking is not supported in Universal LAN Mode"}
+
+    def unban_device(self, mac: str) -> dict[str, Any]:
+        return {"ok": False, "error": "Router MAC blocking is not supported in Universal LAN Mode"}
+
+    def kick_device_native(self, mac: str) -> dict[str, Any] | None:
+        return None
 
     def logout(self) -> None:
         return None

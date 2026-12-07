@@ -146,6 +146,17 @@ class MonitorDB:
             cur.execute(
                 "DELETE FROM device_site_usage WHERE site GLOB '[0-9]*' AND site NOT GLOB '*[a-zA-Z]*';"
             )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS blocked_devices (
+                    mac TEXT PRIMARY KEY,
+                    ip TEXT DEFAULT '',
+                    display_name TEXT DEFAULT '',
+                    dns_blocked INTEGER DEFAULT 0,
+                    updated_at REAL NOT NULL
+                );
+                """
+            )
             # Remove any leftover opt-out canary rows from earlier versions
             cur.execute("DELETE FROM device_domains WHERE domain = '_dns.resolver.arpa' OR domain LIKE '%._dns.resolver.arpa'")
             cur.execute("DELETE FROM dns_visits WHERE domain = '_dns.resolver.arpa' OR domain LIKE '%._dns.resolver.arpa'")
@@ -668,6 +679,33 @@ class MonitorDB:
                 LIMIT ?
                 """,
                 (clean_mac, start_day, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def set_dns_blocked(self, mac: str, ip: str, display_name: str, blocked: bool) -> None:
+        clean_mac = mac.replace("-", ":").upper().strip()
+        with self._lock:
+            if not blocked:
+                self._conn.execute("DELETE FROM blocked_devices WHERE mac = ?;", (clean_mac,))
+            else:
+                self._conn.execute(
+                    """
+                    INSERT INTO blocked_devices (mac, ip, display_name, dns_blocked, updated_at)
+                    VALUES (?, ?, ?, 1, ?)
+                    ON CONFLICT(mac) DO UPDATE SET
+                        ip = COALESCE(NULLIF(excluded.ip, ''), blocked_devices.ip),
+                        display_name = COALESCE(NULLIF(excluded.display_name, ''), blocked_devices.display_name),
+                        dns_blocked = 1,
+                        updated_at = excluded.updated_at
+                    """,
+                    (clean_mac, ip or "", display_name or clean_mac, time.time()),
+                )
+            self._conn.commit()
+
+    def get_dns_blocked_devices(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT mac, ip, display_name, dns_blocked, updated_at FROM blocked_devices WHERE dns_blocked = 1 ORDER BY updated_at DESC;"
             ).fetchall()
             return [dict(r) for r in rows]
 

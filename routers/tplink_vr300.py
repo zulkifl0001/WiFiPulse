@@ -58,6 +58,21 @@ def parse_cgi_response(text: str) -> tuple[dict[int, list[dict[str, str]]], int]
     return sections, error_code
 
 
+def _normalize_ban_mac(mac: str) -> str:
+    clean = mac.replace("-", ":").upper().strip()
+    if not re.match(r"^(?:[0-9A-F]{2}:){5}[0-9A-F]{2}$", clean):
+        raise ValueError(f"Invalid MAC address: {mac}")
+    if clean in ("00:00:00:00:00:00", "FF:FF:FF:FF:FF:FF"):
+        raise ValueError(f"Refusing to block reserved MAC: {mac}")
+    return clean
+
+
+def _build_blacklist_entry_name(name: str, mac: str) -> str:
+    norm_mac = _normalize_ban_mac(mac)
+    clean = re.sub(r"[^A-Za-z0-9_-]", "", (name or "").strip())[:16] or "Device"
+    return f"{clean}#{norm_mac.replace(':', '')}_bl"
+
+
 class ArcherVR300Client(RouterAdapter):
     """Thread-safe client for TP-Link Archer VR300 (RSA + CGI/TR-069 API)."""
 
@@ -69,6 +84,7 @@ class ArcherVR300Client(RouterAdapter):
         traffic_monitor_toggle=True,
         dhcp_dns_control=True,
         radio_details=True,
+        access_control=True,
     )
 
     def __init__(self, host: str, username: str, password: str, timeout: float = 5.0) -> None:
@@ -293,3 +309,115 @@ class ArcherVR300Client(RouterAdapter):
                 "if_sts": if_sts,
                 "stat_entries": stat_entries,
             }
+
+    def _get_banned_devices_unlocked(self) -> list[dict[str, Any]]:
+        if not self._authenticated:
+            self._login_unlocked()
+        payload = (
+            "[INTERNAL_HOST#0,0,0,0,0,0#0,0,0,0,0,0]0,0\r\n"
+            "[RULE#0,0,0,0,0,0#0,0,0,0,0,0]1,0\r\n"
+        )
+        sections, err = self._cgi_post_unlocked("5&5", payload)
+        if err != 0:
+            return []
+        hosts_by_name: dict[str, dict[str, str]] = {}
+        for h in sections.get(0, []):
+            ename = h.get("entryName", "")
+            if ename:
+                hosts_by_name[ename] = h
+
+        banned: list[dict[str, Any]] = []
+        for r in sections.get(1, []):
+            if r.get("isParentCtrl") == "0" and r.get("action") == "1":
+                ref = r.get("internalHostRef", "")
+                h = hosts_by_name.get(ref)
+                if not h:
+                    continue
+                mac = (h.get("mac") or "").replace("-", ":").upper().strip()
+                if not mac:
+                    continue
+                display = ref.rsplit("#", 1)[0] if "#" in ref else ref
+                banned.append({
+                    "mac": mac,
+                    "name": display or mac,
+                    "entry_name": ref,
+                    "host_stack": h.get("_stack", ""),
+                    "rule_stack": r.get("_stack", ""),
+                })
+        return banned
+
+    def get_banned_devices(self) -> list[dict[str, Any]]:
+        with self._lock:
+            try:
+                return self._get_banned_devices_unlocked()
+            except Exception:
+                return []
+
+    def ban_device(self, mac: str, name: str = "") -> dict[str, Any]:
+        norm_mac = _normalize_ban_mac(mac)
+        entry_name = _build_blacklist_entry_name(name, norm_mac)
+        with self._lock:
+            if not self._authenticated:
+                self._login_unlocked()
+            existing = self._get_banned_devices_unlocked()
+            already = any(b["mac"] == norm_mac for b in existing)
+
+            # Enforce Blacklist mode (firewallMode=1) and enable Access Control
+            fw_payload = (
+                "[FIREWALL#0,0,0,0,0,0#0,0,0,0,0,0]0,2\r\n"
+                "firewallMode=1\r\n"
+                "enable=1\r\n"
+            )
+            _, fw_err = self._cgi_post_unlocked("2", fw_payload)
+            if fw_err != 0:
+                return {"ok": False, "error": f"Router FIREWALL update failed (err {fw_err})"}
+
+            if already:
+                return {"ok": True, "already_banned": True, "mac": norm_mac}
+
+            add_payload = (
+                "[INTERNAL_HOST#0,0,0,0,0,0#0,0,0,0,0,0]0,4\r\n"
+                "type=1\r\n"
+                f"entryName={entry_name}\r\n"
+                f"mac={norm_mac}\r\n"
+                "isParentCtrl=0\r\n"
+                "[RULE#0,0,0,0,0,0#0,0,0,0,0,0]1,7\r\n"
+                "isParentCtrl=0\r\n"
+                f"ruleName={entry_name}\r\n"
+                f"internalHostRef={entry_name}\r\n"
+                "externalHostRef=\r\n"
+                "scheduleRef=\r\n"
+                "action=1\r\n"
+                "enable=1\r\n"
+            )
+            _, add_err = self._cgi_post_unlocked("3&3", add_payload)
+            if add_err != 0:
+                return {"ok": False, "error": f"Router blacklist add failed (err {add_err})"}
+            return {"ok": True, "mac": norm_mac, "entry_name": entry_name}
+
+    def unban_device(self, mac: str) -> dict[str, Any]:
+        norm_mac = _normalize_ban_mac(mac)
+        with self._lock:
+            if not self._authenticated:
+                self._login_unlocked()
+            existing = self._get_banned_devices_unlocked()
+            matches = [b for b in existing if b["mac"] == norm_mac]
+            removed = 0
+            for item in matches:
+                rstk = item.get("rule_stack")
+                hstk = item.get("host_stack")
+                if rstk and hstk:
+                    del_payload = (
+                        f"[RULE#{rstk}#0,0,0,0,0,0]0,0\r\n"
+                        f"[INTERNAL_HOST#{hstk}#0,0,0,0,0,0]1,0\r\n"
+                    )
+                    _, derr = self._cgi_post_unlocked("4&4", del_payload)
+                    if derr == 0:
+                        removed += 1
+            remaining = [b for b in existing if b["mac"] != norm_mac]
+            if not remaining:
+                self._cgi_post_unlocked(
+                    "2",
+                    "[FIREWALL#0,0,0,0,0,0#0,0,0,0,0,0]0,1\r\nenable=0\r\n",
+                )
+            return {"ok": True, "mac": norm_mac, "removed": removed}

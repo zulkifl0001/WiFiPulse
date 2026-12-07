@@ -128,6 +128,17 @@ def parse_dns_query(packet: bytes) -> tuple[str | None, int]:
     return (qname.lower().strip(".") if qname else None), qtype
 
 
+def _question_end_offset(query_pkt: bytes, qdcount: int) -> int:
+    """Return byte offset immediately after the DNS question section."""
+    offset = 12
+    for _ in range(qdcount):
+        _, offset = _read_dns_name(query_pkt, offset)
+        offset += 4
+        if offset > len(query_pkt):
+            return len(query_pkt)
+    return offset
+
+
 def _build_nxdomain_reply(query_pkt: bytes) -> bytes:
     """Build a minimal RFC-1035 NXDOMAIN response (used to opt out of DDR _dns.resolver.arpa)."""
     if len(query_pkt) < 12:
@@ -135,15 +146,36 @@ def _build_nxdomain_reply(query_pkt: bytes) -> bytes:
     txid, flags, qdcount = struct.unpack("!HHH", query_pkt[:6])
     rd = flags & 0x0100
     resp_flags = 0x8483 | rd  # QR=1, AA=1, RA=1, RCODE=3 (NXDOMAIN)
-    offset = 12
-    for _ in range(qdcount):
-        _, offset = _read_dns_name(query_pkt, offset)
-        offset += 4
-        if offset > len(query_pkt):
-            offset = len(query_pkt)
-            break
+    offset = _question_end_offset(query_pkt, qdcount)
     header = struct.pack("!HHHHHH", txid, resp_flags, qdcount, 0, 0, 0)
     return header + query_pkt[12:offset]
+
+
+def _build_sinkhole_reply(query_pkt: bytes, qtype: int) -> bytes:
+    """Build a Pi-hole-style Null-IP DNS sinkhole response (0.0.0.0 / :: / NODATA, TTL=5).
+
+    Returning NOERROR prevents OS resolvers from failing over to Secondary DNS.
+    """
+    if len(query_pkt) < 12:
+        return b""
+    txid, flags, qdcount = struct.unpack("!HHH", query_pkt[:6])
+    rd = flags & 0x0100
+    resp_flags = 0x8480 | rd  # QR=1, AA=1, RA=1, RCODE=0 (NOERROR)
+    offset = _question_end_offset(query_pkt, qdcount)
+    question = query_pkt[12:offset]
+
+    ancount = 0
+    answer = b""
+    if qdcount >= 1:
+        if qtype == 1:  # A -> 0.0.0.0
+            ancount = 1
+            answer = struct.pack("!HHHIH", 0xC00C, 1, 1, 5, 4) + b"\x00\x00\x00\x00"
+        elif qtype == 28:  # AAAA -> ::
+            ancount = 1
+            answer = struct.pack("!HHHIH", 0xC00C, 28, 1, 5, 16) + (b"\x00" * 16)
+
+    header = struct.pack("!HHHHHH", txid, resp_flags, qdcount, ancount, 0, 0)
+    return header + question + answer
 
 
 def parse_dns_answers_ipv4(packet: bytes) -> list[str]:
@@ -223,8 +255,13 @@ class LocalDNSServer:
         self._tcp_error: str | None = None
         self.total_queries = 0
         self.canary_blocks = 0
+        self.blocked_queries = 0
         self.lan_clients: set[str] = set()
+        self._blocked_ips: set[str] = set()
         self._ip_to_domain: OrderedDict[str, tuple[str, float]] = OrderedDict()
+
+    def set_blocked_ips(self, ips: set[str]) -> None:
+        self._blocked_ips = {ip.strip() for ip in ips if ip and ip.strip()}
 
     def lookup_ip(self, ip: str) -> str | None:
         entry = self._ip_to_domain.get(ip)
@@ -238,6 +275,8 @@ class LocalDNSServer:
             "port": self.port,
             "total_queries": self.total_queries,
             "canary_blocks": self.canary_blocks,
+            "blocked_queries": self.blocked_queries,
+            "blocked_ip_count": len(self._blocked_ips),
             "lan_client_count": len(self.lan_clients),
             "lan_clients": sorted(self.lan_clients),
             "cached_ips": len(self._ip_to_domain),
@@ -332,6 +371,12 @@ class LocalDNSServer:
             self.canary_blocks += 1
             self.lan_clients.add(client_ip)
             return _build_nxdomain_reply(data) or None
+
+        # Per-device DNS Block (Null-IP sinkhole so clients do not fail over to secondary DNS)
+        if client_ip in self._blocked_ips:
+            self.blocked_queries += 1
+            self.lan_clients.add(client_ip)
+            return _build_sinkhole_reply(data, qtype) or None
 
         reply: bytes | None = None
         for upstream in self.upstreams:

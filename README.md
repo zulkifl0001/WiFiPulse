@@ -14,7 +14,16 @@ Many older ISP and budget routers (like the **TP-Link Archer VR300**) do not sho
 | Fluctuation X-Ray (Gateway vs `1.1.1.1` Ping) & Wi-Fi PHY | Yes (auto-detects gateway) | Yes (+ VDSL2 SNR / CRC / sync) |
 | Other Devices' Live Bandwidth & Per-Website Bytes | - | Yes (Hardware-NAT-proof radio counters) |
 
-By default (`ROUTER_MODE=auto`), WiFi Pulse launches in **Universal Mode** with zero configuration. Add `ROUTER_PASS` in `.env` to unlock TP-Link router telemetry, or contribute an adapter for your router in [CONTRIBUTING.md](CONTRIBUTING.md).
+By default (`ROUTER_MODE=auto`), WiFi Pulse launches in **Universal Mode** with zero configuration. Sign in via the in-app **Router Login** dialog (or set `ROUTER_PASS` in `.env`) to unlock native router controls and auto-detect your router brand:
+
+- **TP-Link Archer VR300 / Classic CGI** (hardware-verified: speeds, kick/ban, 1-click DHCP DNS, VDSL2)
+- **ASUS / AsusWRT & Merlin (Beta):** Client list, band info, kick/ban, DHCP DNS
+- **OpenWrt / GL.iNet (Beta):** Client list, Wi-Fi byte counters, kick/ban, DHCP DNS
+- **NETGEAR Nighthawk / Orbi (Beta):** SOAP client list, band info, kick/ban
+- **Ubiquiti UniFi OS / Controller (Beta):** Client list, byte counters, native kick & ban
+- **AVM FRITZ!Box TR-064 (Beta):** Client list, WAN block/unblock
+- **MikroTik RouterOS v7 (Beta):** DHCP leases, MAC firewall drop, DHCP DNS
+- **Generic LAN Fallback:** Works on any router with zero password (or opens your router admin page directly)
 
 ## Key Features
 
