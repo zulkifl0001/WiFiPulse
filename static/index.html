@@ -1,0 +1,507 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>WiFi Pulse - Live Router &amp; Network Monitor</title>
+  <link rel="stylesheet" href="/static/styles.css?v=6">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-title">
+        <span class="pulse-dot" id="live-dot" aria-hidden="true"></span>
+        <h1>WiFi Pulse</h1>
+        <span class="badge badge-muted" id="router-badge">Router</span>
+      </div>
+      <p class="brand-sub" id="router-meta">Connecting to router…</p>
+    </div>
+
+    <div class="toolbar">
+      <button type="button" class="btn btn-secondary" id="btn-setup-wizard" title="Run first-time network and DNS setup checks">
+        Setup Wizard <span class="setup-dot hidden" id="setup-dot" aria-hidden="true"></span>
+      </button>
+      <button type="button" class="btn btn-secondary" id="btn-privacy" aria-pressed="false" title="Anonymize device names, MACs, SSIDs, and WAN IP for screenshots">
+        Privacy Blur: OFF
+      </button>
+      <button type="button" class="btn btn-secondary" id="btn-demo" aria-pressed="false" title="Preview simulated household traffic without touching your router">
+        Demo Mode: OFF
+      </button>
+      <button type="button" class="btn btn-secondary" id="btn-traffic-mon" title="Toggle router Traffic Monitor (STAT_CFG)">
+        Traffic Monitor: <span id="traffic-mon-label">…</span>
+      </button>
+      <button type="button" class="btn btn-secondary" id="btn-pause">Pause</button>
+      <button type="button" class="btn btn-secondary" id="btn-reset">Reset Sessions</button>
+      <span class="ws-pill" id="ws-status">Connecting</span>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Live Diagnosis Banner -->
+    <section class="diag-banner diag-info" id="diag-banner" aria-live="polite">
+      <div class="diag-main">
+        <strong id="diag-title">Initializing telemetry…</strong>
+        <p id="diag-detail">Polling router and local network probes.</p>
+      </div>
+      <ul class="diag-recs" id="diag-recs"></ul>
+    </section>
+
+    <!-- 6 KPI Cards -->
+    <section class="kpi-grid" aria-label="Live network metrics">
+      <article class="kpi-card">
+        <div class="kpi-label">Active Devices</div>
+        <div class="kpi-value" id="kpi-devices">--</div>
+        <div class="kpi-sub" id="kpi-devices-sub">2.4G: -- · 5G: -- · LAN: --</div>
+      </article>
+
+      <article class="kpi-card">
+        <div class="kpi-label">Live Throughput</div>
+        <div class="kpi-value" id="kpi-throughput">--</div>
+        <div class="kpi-sub" id="kpi-throughput-sub">DL: -- · UL: --</div>
+      </article>
+
+      <article class="kpi-card">
+        <div class="kpi-label">Ping &amp; Jitter</div>
+        <div class="kpi-value" id="kpi-ping">--</div>
+        <div class="kpi-sub" id="kpi-ping-sub">GW: -- · 1.1.1.1: --</div>
+      </article>
+
+      <article class="kpi-card">
+        <div class="kpi-label">This PC Wi-Fi PHY</div>
+        <div class="kpi-value" id="kpi-phy">--</div>
+        <div class="kpi-sub" id="kpi-phy-sub">RSSI: -- · Link: --</div>
+      </article>
+
+      <article class="kpi-card" id="kpi-card-dsl">
+        <div class="kpi-label">VDSL2 Line Health</div>
+        <div class="kpi-value" id="kpi-dsl">--</div>
+        <div class="kpi-sub" id="kpi-dsl-sub">SNR: -- · CRC: --</div>
+      </article>
+
+      <article class="kpi-card">
+        <div class="kpi-label">Top Device Now</div>
+        <div class="kpi-value kpi-value-sm" id="kpi-top">--</div>
+        <div class="kpi-sub" id="kpi-top-sub">Idle</div>
+      </article>
+    </section>
+
+    <!-- 2 Synchronized Live Charts -->
+    <section class="charts-grid" aria-label="Live time-series charts">
+      <article class="panel">
+        <div class="panel-head">
+          <h2>House Bandwidth Over Time (Mbps)</h2>
+          <div class="legend">
+            <span class="leg-item"><i class="swatch swatch-dl"></i>Download</span>
+            <span class="leg-item"><i class="swatch swatch-ul"></i>Upload</span>
+          </div>
+        </div>
+        <div class="canvas-wrap">
+          <canvas id="chart-bw"></canvas>
+        </div>
+      </article>
+
+      <article class="panel">
+        <div class="panel-head">
+          <h2>Fluctuation X-Ray (Latency ms &amp; Link)</h2>
+          <div class="legend">
+            <span class="leg-item"><i class="swatch swatch-gw"></i>Gateway (Router)</span>
+            <span class="leg-item"><i class="swatch swatch-wan"></i>Internet (1.1.1.1)</span>
+          </div>
+        </div>
+        <div class="canvas-wrap">
+          <canvas id="chart-rtt"></canvas>
+        </div>
+      </article>
+    </section>
+
+    <!-- Right Now: Live Activity Intelligence -->
+    <section class="panel" id="activity-panel" aria-label="Live household activity">
+      <div class="panel-head">
+        <div>
+          <h2>Right Now: What's Happening on Your Wi-Fi</h2>
+          <p class="panel-sub">Inferred from live DNS queries and bitrate patterns. Click any card to inspect that device.</p>
+        </div>
+      </div>
+      <div class="now-doing-grid" id="now-doing-grid"></div>
+      <div class="household-breakdown hidden" id="household-breakdown">
+        <div class="breakdown-head">
+          <span class="muted">Last 24h Household Activity Mix</span>
+          <div class="bar-legend" id="household-breakdown-legend"></div>
+        </div>
+        <div class="segmented-bar" id="household-breakdown-bar" role="img" aria-label="24-hour household activity category breakdown"></div>
+      </div>
+    </section>
+
+    <!-- Connected Devices Table -->
+    <section class="panel">
+      <div class="panel-head">
+        <div>
+          <h2 id="devices-heading">Connected Devices &amp; Usage</h2>
+          <p class="panel-sub">Click any row to inspect its live bandwidth timeline. Click ✎ to name a device.</p>
+        </div>
+        <div class="filter-bar">
+          <label class="toggle-check">
+            <input type="checkbox" id="show-offline"> Show offline
+          </label>
+        </div>
+      </div>
+
+      <div id="table-status" class="sr-only" role="status"></div>
+
+      <div tabindex="0" role="region" aria-labelledby="devices-caption" class="table-wrapper">
+        <table id="devices-table">
+          <caption id="devices-caption" class="sr-only">Connected Wi-Fi and LAN devices with current and cumulative data usage</caption>
+          <thead>
+            <tr>
+              <th scope="col" data-type="string">
+                <button type="button" commandfor="devices-table" command="--sort" aria-description="Sortable">
+                  <span>Device</span><span class="sort-icon" aria-hidden="true"></span>
+                </button>
+              </th>
+              <th scope="col" data-type="string">
+                <button type="button" commandfor="devices-table" command="--sort" aria-description="Sortable">
+                  <span>Band</span><span class="sort-icon" aria-hidden="true"></span>
+                </button>
+              </th>
+              <th scope="col" data-type="string">
+                <button type="button" commandfor="devices-table" command="--sort" aria-description="Sortable">
+                  <span>Network</span><span class="sort-icon" aria-hidden="true"></span>
+                </button>
+              </th>
+              <th scope="col" data-type="number">
+                <button type="button" commandfor="devices-table" command="--sort" aria-description="Sortable">
+                  <span>Connected Since</span><span class="sort-icon" aria-hidden="true"></span>
+                </button>
+              </th>
+              <th scope="col" data-type="number" aria-sort="descending">
+                <button type="button" commandfor="devices-table" command="--sort" aria-description="Sortable">
+                  <span>Current Speed</span><span class="sort-icon" aria-hidden="true"></span>
+                </button>
+              </th>
+              <th scope="col" data-type="number">
+                <button type="button" commandfor="devices-table" command="--sort" aria-description="Sortable">
+                  <span>Used Since Connected</span><span class="sort-icon" aria-hidden="true"></span>
+                </button>
+              </th>
+              <th scope="col" data-type="number">
+                <button type="button" commandfor="devices-table" command="--sort" aria-description="Sortable">
+                  <span>Router Assoc. Pkts</span><span class="sort-icon" aria-hidden="true"></span>
+                </button>
+              </th>
+            </tr>
+          </thead>
+          <tbody id="devices-tbody"></tbody>
+        </table>
+      </div>
+
+      <!-- Inline Selected Device Detail Drawer -->
+      <div class="device-detail hidden" id="device-detail">
+        <div class="panel-head">
+          <div>
+            <h3 id="detail-title">Device Timeline</h3>
+            <p class="panel-sub" id="detail-sub"></p>
+          </div>
+          <div class="toolbar">
+            <button type="button" class="btn btn-sm" id="btn-view-history">View Full History →</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-close-detail">Close</button>
+          </div>
+        </div>
+        <div class="canvas-wrap canvas-wrap-sm">
+          <canvas id="chart-device"></canvas>
+        </div>
+        <div class="detail-timelines">
+          <div class="timeline-block">
+            <div class="breakdown-head">
+              <h4>24-Hour Presence &amp; Band Timeline</h4>
+              <span class="muted" id="detail-presence-meta">Loading…</span>
+            </div>
+            <div class="presence-bar" id="detail-presence-bar" role="img" aria-label="24-hour device presence and Wi-Fi band timeline"></div>
+            <div class="bar-legend">
+              <span class="leg-item"><i class="swatch swatch-5g"></i>5 GHz</span>
+              <span class="leg-item"><i class="swatch swatch-24g"></i>2.4 GHz</span>
+              <span class="leg-item"><i class="swatch swatch-lan"></i>Wired LAN</span>
+              <span class="leg-item"><i class="swatch swatch-off"></i>Offline</span>
+            </div>
+          </div>
+          <div class="timeline-block">
+            <div class="breakdown-head">
+              <h4>24h Activity Breakdown</h4>
+              <div class="bar-legend" id="detail-breakdown-legend"></div>
+            </div>
+            <div class="segmented-bar" id="detail-breakdown-bar" role="img" aria-label="24-hour device activity category breakdown"></div>
+          </div>
+        </div>
+        <div class="site-usage-panel">
+          <div class="breakdown-head">
+            <div>
+              <h4>Per-Website Data Usage</h4>
+              <span class="muted">Estimated via DNS + live bandwidth · <span id="detail-usage-summary">Loading…</span></span>
+            </div>
+            <select id="detail-usage-range" class="select-input" aria-label="Per-website usage time range">
+              <option value="session">This Session</option>
+              <option value="today" selected>Today</option>
+              <option value="7d">Last 7 Days</option>
+              <option value="30d">Last 30 Days</option>
+            </select>
+          </div>
+          <div class="dest-table-wrap">
+            <table class="compact-table" id="detail-usage-table">
+              <thead>
+                <tr>
+                  <th>Website / Service</th>
+                  <th>Current Speed</th>
+                  <th>Used (DL / UL)</th>
+                  <th>Share &amp; Active Time</th>
+                </tr>
+              </thead>
+              <tbody id="detail-usage-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="detail-activity-grid">
+          <div>
+            <h4>Recent Website Visits (Timestamped)</h4>
+            <div class="mini-list" id="detail-visits"></div>
+          </div>
+          <div>
+            <h4>Top Domains (Last 24h)</h4>
+            <div class="mini-list" id="detail-domains"></div>
+          </div>
+          <div id="detail-conns-wrap" class="hidden">
+            <h4>Live Active Processes &amp; Servers (This PC)</h4>
+            <div class="mini-list" id="detail-conns"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Websites, Servers & Live DNS Feed -->
+    <section class="panel" id="destinations-panel">
+      <div class="panel-head">
+        <div>
+          <h2>Websites, Servers &amp; Visit History</h2>
+          <p class="panel-sub" id="dns-status-line">Checking local DNS logger…</p>
+        </div>
+        <div class="toolbar">
+          <div class="toolbar" id="router-dns-controls">
+            <label class="muted" for="router-dns-select">Router LAN DNS:</label>
+            <select id="router-dns-select" class="select-input" aria-label="Router LAN DNS mode">
+              <option value="default">Default (Off)</option>
+              <option value="fallback">Safe Fallback (PC → Router)</option>
+              <option value="strict">Strict (PC Only)</option>
+            </select>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-dns-help" commandfor="dns-help-popover" command="toggle-popover" aria-expanded="false">Why?</button>
+          </div>
+          <div id="dns-help-popover" popover="auto" class="info-popover">
+            <strong>Router LAN DNS Modes</strong>
+            <ul>
+              <li><strong>Safe Fallback (Recommended):</strong> Sets Primary DNS to this PC and Secondary DNS to your router (instead of <code>8.8.8.8</code>). Prevents Android Private DNS &amp; Windows/Chrome DoH from auto-bypassing your monitor while keeping internet working if this PC sleeps.</li>
+              <li><strong>Strict (PC Only):</strong> Removes Secondary DNS completely for maximum capture (auto-restores when you quit WiFi Pulse).</li>
+              <li><strong>Note:</strong> Devices that force custom DoH/DoT or iCloud Private Relay still encrypt DNS off-LAN and will show an <em>Encrypted DNS?</em> badge.</li>
+            </ul>
+          </div>
+          <div class="tab-group" role="tablist" aria-label="Traffic destination views">
+            <button type="button" class="btn btn-sm tab-btn active" id="tab-dns-feed" role="tab" aria-selected="true">Website History (Timeline)</button>
+            <button type="button" class="btn btn-sm tab-btn" id="tab-local-conns" role="tab" aria-selected="false">This PC: Live Servers</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="dns-doh-warning" class="dns-warning-bar hidden" role="status">
+        <span id="dns-doh-warning-text"></span>
+        <button type="button" class="btn btn-sm" id="btn-fix-doh">Switch to Safe Fallback</button>
+      </div>
+
+      <search class="history-controls" id="history-controls">
+        <select id="dest-device-select" class="select-input" aria-label="Filter by device">
+          <option value="">All Devices</option>
+        </select>
+        <select id="dest-range-select" class="select-input" aria-label="Time range">
+          <option value="15">Last 15 min</option>
+          <option value="60" selected>Last 1 hour</option>
+          <option value="360">Last 6 hours</option>
+          <option value="1440">Last 24 hours</option>
+        </select>
+        <label class="toggle-check">
+          <input type="checkbox" id="clean-sites-check" checked> Main websites only
+        </label>
+        <label class="toggle-check">
+          <input type="checkbox" id="hide-noise-check" checked> Hide background noise
+        </label>
+        <input type="search" id="dest-filter" class="search-input" placeholder="Filter domain, service, process…">
+      </search>
+
+      <div id="panel-dns-feed" class="dest-table-wrap">
+        <table class="compact-table">
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>Device</th>
+              <th>Service</th>
+              <th>Website / Domain</th>
+            </tr>
+          </thead>
+          <tbody id="dns-feed-tbody"></tbody>
+        </table>
+      </div>
+
+      <div id="panel-local-conns" class="dest-table-wrap hidden">
+        <table class="compact-table">
+          <thead>
+            <tr>
+              <th>Process</th>
+              <th>Service</th>
+              <th>Remote Server / Host</th>
+              <th>Port</th>
+              <th>State</th>
+            </tr>
+          </thead>
+          <tbody id="local-conns-tbody"></tbody>
+        </table>
+      </div>
+
+      <div class="setup-inline-cta muted">
+        <span>Want to see websites for all phones and TVs on your Wi-Fi?</span>
+        <button type="button" class="btn btn-secondary btn-xs" id="btn-open-wizard-inline">Open Setup Wizard</button>
+      </div>
+    </section>
+
+    <!-- Router Radios & Interfaces -->
+    <section class="panel" id="radios-panel">
+      <div class="panel-head">
+        <h2>Router Radios &amp; WAN Details</h2>
+      </div>
+      <div class="radios-grid" id="radios-grid"></div>
+    </section>
+  </main>
+
+  <dialog id="setup-wizard" class="setup-dialog" closedby="any" aria-labelledby="setup-wizard-title">
+    <div class="setup-dialog-head">
+      <div>
+        <h1 id="setup-wizard-title">WiFi Pulse Setup Wizard</h1>
+        <p class="panel-sub">Automatic checks for Windows Firewall, PC DNS, and router website logging.</p>
+      </div>
+      <div class="setup-head-actions">
+        <span class="setup-badge setup-badge-muted hidden" id="setup-admin-badge">Admin Active</span>
+        <span class="setup-badge setup-badge-warn" id="setup-overall-badge">Checking...</span>
+        <form method="dialog">
+          <button type="submit" class="btn btn-secondary" aria-label="Close setup wizard">Close</button>
+        </form>
+      </div>
+    </div>
+
+    <div class="setup-auto-bar">
+      <div>
+        <strong>One-Click Setup</strong>
+        <p class="setup-step-desc">Automatically configures local permissions and this device's DNS without any command line.</p>
+      </div>
+      <button type="button" class="btn btn-primary" id="btn-wiz-auto-all">Auto-Setup Everything (1-Click)</button>
+    </div>
+
+    <div class="setup-feedback hidden" id="setup-feedback" aria-live="polite"></div>
+    <details class="setup-adv-fallback hidden" id="setup-adv-fallback">
+      <summary>Advanced manual option</summary>
+      <div class="setup-cmd-fallback" id="setup-cmd-fallback">
+        <code class="cmd-line" id="setup-fallback-code"></code>
+        <button type="button" class="btn btn-secondary btn-xs" id="btn-copy-fallback" data-copy-target="setup-fallback-code">Copy Command</button>
+      </div>
+    </details>
+
+    <div class="setup-steps">
+      <section class="setup-step">
+        <div class="setup-step-head">
+          <h2 id="wiz-step1-title">1. Windows Firewall (LAN DNS Port 53)</h2>
+          <span class="setup-badge setup-badge-warn" id="wiz-fw-badge">Checking</span>
+        </div>
+        <p class="setup-step-desc" id="wiz-fw-desc">Checking inbound UDP/TCP port 53 firewall rules and network profile...</p>
+        <div class="setup-step-actions">
+          <button type="button" class="btn btn-secondary" id="btn-wiz-firewall">Allow LAN DNS</button>
+        </div>
+      </section>
+
+      <section class="setup-step">
+        <div class="setup-step-head">
+          <h2 id="wiz-step2-title">2. This PC's DNS Setting</h2>
+          <span class="setup-badge setup-badge-warn" id="wiz-pc-dns-badge">Checking</span>
+        </div>
+        <p class="setup-step-desc" id="wiz-pc-dns-desc">Checking active Wi-Fi/Ethernet DNS servers...</p>
+        <div class="setup-step-actions">
+          <button type="button" class="btn btn-secondary" id="btn-wiz-pc-dns">Configure This Device's DNS</button>
+        </div>
+      </section>
+
+      <section class="setup-step">
+        <div class="setup-step-head">
+          <h2>3. Router DHCP DNS (All-Device Website History)</h2>
+          <span class="setup-badge setup-badge-warn" id="wiz-router-dns-badge">Checking</span>
+        </div>
+        <p class="setup-step-desc" id="wiz-router-dns-desc">To log websites for phones and TVs, set your router's DHCP DNS to route through this PC first:</p>
+        <div class="setup-copy-grid">
+          <div class="setup-copy-row">
+            <span class="muted">Primary DNS:</span>
+            <code class="mono" id="wiz-primary-dns">--</code>
+            <button type="button" class="btn btn-secondary btn-xs" id="btn-copy-primary" data-copy-target="wiz-primary-dns">Copy</button>
+          </div>
+          <div class="setup-copy-row">
+            <span class="muted">Secondary DNS:</span>
+            <code class="mono" id="wiz-secondary-dns">--</code>
+            <button type="button" class="btn btn-secondary btn-xs" id="btn-copy-secondary" data-copy-target="wiz-secondary-dns">Copy</button>
+          </div>
+        </div>
+        <div class="setup-step-actions">
+          <button type="button" class="btn btn-primary hidden" id="btn-wiz-router-dns">Enable Safe Fallback (PC -&gt; Router)</button>
+          <a class="btn btn-secondary" id="wiz-router-admin-link" href="http://192.168.1.1" target="_blank" rel="noopener">Open Router Admin</a>
+        </div>
+      </section>
+
+      <section class="setup-step">
+        <div class="setup-step-head">
+          <h2>4. Optional Router Adapter (Per-Device Speeds)</h2>
+          <span class="setup-badge setup-badge-muted" id="wiz-adapter-badge">Universal Mode</span>
+        </div>
+        <p class="setup-step-desc">Universal Mode works on any router with zero password. Supported TP-Link routers can also unlock per-device Wi-Fi speeds and 1-click DHCP DNS control.</p>
+        <form id="setup-router-form" class="setup-form-grid">
+          <label>
+            <span class="muted">Mode</span>
+            <select id="wiz-router-mode" class="select-input">
+              <option value="auto">Auto (recommended)</option>
+              <option value="generic">Generic LAN (no password)</option>
+              <option value="tplink">TP-Link Archer VR300</option>
+            </select>
+          </label>
+          <label>
+            <span class="muted">Router IP</span>
+            <input type="text" id="wiz-router-host" class="search-input" value="auto" placeholder="auto or 192.168.1.1">
+          </label>
+          <label>
+            <span class="muted">Username</span>
+            <input type="text" id="wiz-router-user" class="search-input" value="admin" autocomplete="username">
+          </label>
+          <label>
+            <span class="muted">Password</span>
+            <input type="password" id="wiz-router-pass" class="search-input" placeholder="Leave blank to keep current" autocomplete="current-password">
+          </label>
+          <div class="setup-form-submit">
+            <button type="submit" class="btn btn-secondary" id="btn-wiz-save-router">Save to .env</button>
+          </div>
+        </form>
+      </section>
+    </div>
+
+    <div class="setup-footer">
+      <label class="toggle-check">
+        <input type="checkbox" id="setup-dont-show"> Don't open automatically on startup
+      </label>
+      <div class="setup-footer-btns">
+        <button type="button" class="btn btn-secondary" id="btn-wiz-recheck">Re-check</button>
+        <form method="dialog">
+          <button type="submit" class="btn btn-primary" autofocus>Done</button>
+        </form>
+      </div>
+    </div>
+  </dialog>
+
+  <script src="/static/app.js?v=6"></script>
+</body>
+</html>

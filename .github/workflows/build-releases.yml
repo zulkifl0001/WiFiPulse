@@ -1,0 +1,53 @@
+name: Build Desktop Releases
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+      - name: Build WiFiPulse Windows app
+        run: pyinstaller --noconfirm wifipulse.spec
+      - name: Package zip
+        shell: pwsh
+        run: Compress-Archive -Path dist/WiFiPulse -DestinationPath WiFiPulse-Windows.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WiFiPulse-Windows
+          path: WiFiPulse-Windows.zip
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+      - name: Build WiFi Pulse macOS app
+        run: pyinstaller --noconfirm wifipulse.spec
+      - name: Create DMG
+        run: |
+          mkdir -p dmg_stage
+          cp -R "dist/WiFi Pulse.app" dmg_stage/
+          ln -s /Applications dmg_stage/Applications
+          hdiutil create -volname "WiFi Pulse" -srcfolder dmg_stage -ov -format UDZO WiFiPulse-macOS.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WiFiPulse-macOS
+          path: WiFiPulse-macOS.dmg
