@@ -98,5 +98,27 @@ class RouterAdapter(ABC):
     def kick_device_native(self, mac: str) -> dict[str, Any] | None:
         return None
 
+    def ban_devices_batch(self, items: list[tuple[str, str]]) -> dict[str, Any]:
+        banned: list[str] = []
+        errors: list[str] = []
+        for mac, name in items:
+            res = self.ban_device(mac, name=name)
+            if res.get("ok"):
+                banned.append(res.get("mac") or mac)
+            else:
+                errors.append(str(res.get("error") or f"Failed to ban {mac}"))
+        return {"ok": len(banned) > 0, "banned": banned, "errors": errors}
+
+    def unban_devices_batch(self, macs: list[str]) -> dict[str, Any]:
+        unbanned: list[str] = []
+        errors: list[str] = []
+        for mac in macs:
+            res = self.unban_device(mac)
+            if res.get("ok"):
+                unbanned.append(res.get("mac") or mac)
+            else:
+                errors.append(str(res.get("error") or f"Failed to unban {mac}"))
+        return {"ok": len(errors) == 0, "unbanned": unbanned, "errors": errors}
+
     def logout(self) -> None:
         return None

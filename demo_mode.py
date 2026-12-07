@@ -813,7 +813,7 @@ class DemoMonitor:
             return {"ok": False, "error": "Device not found"}
         if dev.get("is_this_pc"):
             return {"ok": False, "error": "Cannot block or kick This PC"}
-        dur = max(5, min(300, int(duration_sec)))
+        dur = max(1, min(300, int(duration_sec)))
         name = str(dev.get("nickname") or dev.get("hostname") or "Device")
         self._router_banned[clean] = {"mac": clean, "name": name}
         self._kicking_until[clean] = time.time() + dur
@@ -825,6 +825,33 @@ class DemoMonitor:
         except RuntimeError:
             pass
         return {"ok": True, "mac": clean, "kicking_sec": dur}
+
+    def kick_all_devices(self, duration_sec: int = 10) -> dict[str, Any]:
+        dur = max(1, min(300, int(duration_sec)))
+        now = time.time()
+        macs: list[str] = []
+        for clean, dev in list(self._devices.items()):
+            if not dev.get("is_online") or dev.get("is_this_pc"):
+                continue
+            if clean in self._router_banned and self._kicking_until.get(clean, 0.0) <= now:
+                continue
+            name = str(dev.get("nickname") or dev.get("hostname") or "Device")
+            self._router_banned[clean] = {"mac": clean, "name": name}
+            self._kicking_until[clean] = now + dur
+            macs.append(clean)
+        if not macs:
+            return {"ok": False, "error": "No other online devices to reconnect"}
+
+        def _restore() -> None:
+            for m in macs:
+                self._kicking_until.pop(m, None)
+                self._router_banned.pop(m, None)
+
+        try:
+            asyncio.get_running_loop().call_later(dur, _restore)
+        except RuntimeError:
+            pass
+        return {"ok": True, "count": len(macs), "macs": macs, "kicking_sec": dur}
 
     async def start(self) -> None:
         self._task = asyncio.create_task(self._loop())

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>WiFi Pulse - Live Router &amp; Network Monitor</title>
-  <link rel="stylesheet" href="/static/styles.css?v=10">
+  <link rel="stylesheet" href="/static/styles.css?v=14">
 </head>
 <body>
   <header class="topbar">
@@ -168,6 +168,7 @@
           <p class="panel-sub">Click any row to inspect its live bandwidth timeline. Click ✎ to name a device.</p>
         </div>
         <div class="filter-bar">
+          <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-kick-all">Quick Reconnect All (10s)</button>
           <label class="toggle-check">
             <input type="checkbox" id="show-offline"> Show offline
           </label>
@@ -232,6 +233,7 @@
           <div class="toolbar">
             <div class="detail-access-bar hidden" id="detail-access-bar">
               <button type="button" class="btn btn-secondary btn-sm" id="btn-dev-dns-block">DNS Block</button>
+              <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-dev-quick-kick">Quick Reconnect (10s)</button>
               <button type="button" class="btn btn-danger btn-sm hidden" id="btn-dev-kick">Pause (1m)</button>
               <button type="button" class="btn btn-danger btn-sm" id="btn-dev-ban">Block Internet</button>
             </div>
@@ -341,7 +343,7 @@
             <strong>Router LAN DNS Modes</strong>
             <ul>
               <li><strong>Safe Fallback (Recommended):</strong> Sets Primary DNS to this PC and Secondary DNS to your router (instead of <code>8.8.8.8</code>). Prevents Android Private DNS &amp; Windows/Chrome DoH from auto-bypassing your monitor while keeping internet working if this PC sleeps.</li>
-              <li><strong>Strict (PC Only):</strong> Removes Secondary DNS completely for maximum capture (auto-restores when you quit WiFi Pulse).</li>
+              <li><strong>Strict (PC Only):</strong> Removes Secondary DNS completely for maximum capture on iPhones &amp; Androids (auto-restores to <code>8.8.8.8, 1.1.1.1</code> when this PC sleeps, shuts down, or you quit WiFi Pulse).</li>
               <li><strong>Note:</strong> Devices that force custom DoH/DoT or iCloud Private Relay still encrypt DNS off-LAN and will show an <em>Encrypted DNS?</em> badge.</li>
             </ul>
           </div>
@@ -690,6 +692,6 @@
     </div>
   </dialog>
 
-  <script src="/static/app.js?v=10"></script>
+  <script src="/static/app.js?v=14"></script>
 </body>
 </html>

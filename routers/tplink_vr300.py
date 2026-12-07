@@ -362,37 +362,45 @@ class ArcherVR300Client(RouterAdapter):
             existing = self._get_banned_devices_unlocked()
             already = any(b["mac"] == norm_mac for b in existing)
 
-            # Enforce Blacklist mode (firewallMode=1) and enable Access Control
+            if not already:
+                add_payload = (
+                    "[INTERNAL_HOST#0,0,0,0,0,0#0,0,0,0,0,0]0,4\r\n"
+                    "type=1\r\n"
+                    f"entryName={entry_name}\r\n"
+                    f"mac={norm_mac}\r\n"
+                    "isParentCtrl=0\r\n"
+                    "[RULE#0,0,0,0,0,0#0,0,0,0,0,0]1,7\r\n"
+                    "isParentCtrl=0\r\n"
+                    f"ruleName={entry_name}\r\n"
+                    f"internalHostRef={entry_name}\r\n"
+                    "externalHostRef=\r\n"
+                    "scheduleRef=\r\n"
+                    "action=1\r\n"
+                    "enable=1\r\n"
+                )
+                _, add_err = self._cgi_post_unlocked("3&3", add_payload)
+                if add_err != 0:
+                    return {"ok": False, "error": f"Router blacklist add failed (err {add_err})"}
+
+            # Enforce Blacklist mode (firewallMode=1) and enable Access Control (IPv4 + IPv6)
             fw_payload = (
                 "[FIREWALL#0,0,0,0,0,0#0,0,0,0,0,0]0,2\r\n"
                 "firewallMode=1\r\n"
                 "enable=1\r\n"
+                "[IP6_FIREWALL#0,0,0,0,0,0#0,0,0,0,0,0]1,1\r\n"
+                "enable=1\r\n"
             )
-            _, fw_err = self._cgi_post_unlocked("2", fw_payload)
+            _, fw_err = self._cgi_post_unlocked("2&2", fw_payload)
             if fw_err != 0:
-                return {"ok": False, "error": f"Router FIREWALL update failed (err {fw_err})"}
+                _, fw_err = self._cgi_post_unlocked(
+                    "2",
+                    "[FIREWALL#0,0,0,0,0,0#0,0,0,0,0,0]0,2\r\nfirewallMode=1\r\nenable=1\r\n",
+                )
+                if fw_err != 0:
+                    return {"ok": False, "error": f"Router FIREWALL update failed (err {fw_err})"}
 
             if already:
                 return {"ok": True, "already_banned": True, "mac": norm_mac}
-
-            add_payload = (
-                "[INTERNAL_HOST#0,0,0,0,0,0#0,0,0,0,0,0]0,4\r\n"
-                "type=1\r\n"
-                f"entryName={entry_name}\r\n"
-                f"mac={norm_mac}\r\n"
-                "isParentCtrl=0\r\n"
-                "[RULE#0,0,0,0,0,0#0,0,0,0,0,0]1,7\r\n"
-                "isParentCtrl=0\r\n"
-                f"ruleName={entry_name}\r\n"
-                f"internalHostRef={entry_name}\r\n"
-                "externalHostRef=\r\n"
-                "scheduleRef=\r\n"
-                "action=1\r\n"
-                "enable=1\r\n"
-            )
-            _, add_err = self._cgi_post_unlocked("3&3", add_payload)
-            if add_err != 0:
-                return {"ok": False, "error": f"Router blacklist add failed (err {add_err})"}
             return {"ok": True, "mac": norm_mac, "entry_name": entry_name}
 
     def unban_device(self, mac: str) -> dict[str, Any]:
@@ -416,8 +424,125 @@ class ArcherVR300Client(RouterAdapter):
                         removed += 1
             remaining = [b for b in existing if b["mac"] != norm_mac]
             if not remaining:
-                self._cgi_post_unlocked(
-                    "2",
-                    "[FIREWALL#0,0,0,0,0,0#0,0,0,0,0,0]0,1\r\nenable=0\r\n",
+                _, fw_err = self._cgi_post_unlocked(
+                    "2&2",
+                    "[FIREWALL#0,0,0,0,0,0#0,0,0,0,0,0]0,1\r\nenable=0\r\n"
+                    "[IP6_FIREWALL#0,0,0,0,0,0#0,0,0,0,0,0]1,1\r\nenable=0\r\n",
                 )
+                if fw_err != 0:
+                    self._cgi_post_unlocked(
+                        "2",
+                        "[FIREWALL#0,0,0,0,0,0#0,0,0,0,0,0]0,1\r\nenable=0\r\n",
+                    )
             return {"ok": True, "mac": norm_mac, "removed": removed}
+
+    def ban_devices_batch(self, items: list[tuple[str, str]]) -> dict[str, Any]:
+        banned: list[str] = []
+        errors: list[str] = []
+        with self._lock:
+            if not self._authenticated:
+                self._login_unlocked()
+            existing = self._get_banned_devices_unlocked()
+            existing_macs = {b["mac"] for b in existing}
+            for mac, name in items:
+                try:
+                    norm_mac = _normalize_ban_mac(mac)
+                except ValueError as exc:
+                    errors.append(str(exc))
+                    continue
+                if norm_mac in existing_macs:
+                    banned.append(norm_mac)
+                    continue
+                entry_name = _build_blacklist_entry_name(name, norm_mac)
+                add_payload = (
+                    "[INTERNAL_HOST#0,0,0,0,0,0#0,0,0,0,0,0]0,4\r\n"
+                    "type=1\r\n"
+                    f"entryName={entry_name}\r\n"
+                    f"mac={norm_mac}\r\n"
+                    "isParentCtrl=0\r\n"
+                    "[RULE#0,0,0,0,0,0#0,0,0,0,0,0]1,7\r\n"
+                    "isParentCtrl=0\r\n"
+                    f"ruleName={entry_name}\r\n"
+                    f"internalHostRef={entry_name}\r\n"
+                    "externalHostRef=\r\n"
+                    "scheduleRef=\r\n"
+                    "action=1\r\n"
+                    "enable=1\r\n"
+                )
+                try:
+                    _, add_err = self._cgi_post_unlocked("3&3", add_payload)
+                except Exception as exc:
+                    errors.append(f"{norm_mac}: {exc}")
+                    continue
+                if add_err != 0:
+                    errors.append(f"{norm_mac}: CGI err {add_err}")
+                    continue
+                existing_macs.add(norm_mac)
+                banned.append(norm_mac)
+
+            if banned:
+                fw_payload = (
+                    "[FIREWALL#0,0,0,0,0,0#0,0,0,0,0,0]0,2\r\n"
+                    "firewallMode=1\r\n"
+                    "enable=1\r\n"
+                    "[IP6_FIREWALL#0,0,0,0,0,0#0,0,0,0,0,0]1,1\r\n"
+                    "enable=1\r\n"
+                )
+                _, fw_err = self._cgi_post_unlocked("2&2", fw_payload)
+                if fw_err != 0:
+                    _, fw_err = self._cgi_post_unlocked(
+                        "2",
+                        "[FIREWALL#0,0,0,0,0,0#0,0,0,0,0,0]0,2\r\nfirewallMode=1\r\nenable=1\r\n",
+                    )
+                    if fw_err != 0:
+                        return {"ok": False, "banned": [], "errors": [f"Router FIREWALL update failed (err {fw_err})"]}
+        return {"ok": len(banned) > 0, "banned": banned, "errors": errors}
+
+    def unban_devices_batch(self, macs: list[str]) -> dict[str, Any]:
+        target_set: set[str] = set()
+        errors: list[str] = []
+        for mac in macs:
+            try:
+                target_set.add(_normalize_ban_mac(mac))
+            except ValueError as exc:
+                errors.append(str(exc))
+        unbanned: list[str] = []
+        with self._lock:
+            if not self._authenticated:
+                self._login_unlocked()
+            existing = self._get_banned_devices_unlocked()
+            remaining: list[dict[str, Any]] = []
+            for item in existing:
+                if item["mac"] in target_set:
+                    rstk = item.get("rule_stack")
+                    hstk = item.get("host_stack")
+                    if rstk and hstk:
+                        del_payload = (
+                            f"[RULE#{rstk}#0,0,0,0,0,0]0,0\r\n"
+                            f"[INTERNAL_HOST#{hstk}#0,0,0,0,0,0]1,0\r\n"
+                        )
+                        try:
+                            _, derr = self._cgi_post_unlocked("4&4", del_payload)
+                        except Exception as exc:
+                            errors.append(f"{item['mac']}: {exc}")
+                            remaining.append(item)
+                            continue
+                        if derr == 0:
+                            unbanned.append(item["mac"])
+                        else:
+                            errors.append(f"{item['mac']}: CGI del err {derr}")
+                            remaining.append(item)
+                else:
+                    remaining.append(item)
+            if not remaining:
+                _, fw_err = self._cgi_post_unlocked(
+                    "2&2",
+                    "[FIREWALL#0,0,0,0,0,0#0,0,0,0,0,0]0,1\r\nenable=0\r\n"
+                    "[IP6_FIREWALL#0,0,0,0,0,0#0,0,0,0,0,0]1,1\r\nenable=0\r\n",
+                )
+                if fw_err != 0:
+                    self._cgi_post_unlocked(
+                        "2",
+                        "[FIREWALL#0,0,0,0,0,0#0,0,0,0,0,0]0,1\r\nenable=0\r\n",
+                    )
+        return {"ok": len(errors) == 0, "unbanned": unbanned, "errors": errors}

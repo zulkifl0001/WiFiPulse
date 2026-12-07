@@ -21,6 +21,28 @@ _SERVICE_CANONICAL_SITE: dict[str, str] = {
     "PlayStation": "playstation.com",
     "Epic Games": "epicgames.com",
     "Riot Games": "riotgames.com",
+    "Valorant": "playvalorant.com",
+    "League of Legends": "leagueoflegends.com",
+    "Fortnite": "fortnite.com",
+    "Rocket League": "rocketleague.com",
+    "Roblox": "roblox.com",
+    "Minecraft": "minecraft.net",
+    "Apex Legends": "apexlegends.com",
+    "EA Sports FC": "easports.com",
+    "EA": "ea.com",
+    "Call of Duty / Battle.net": "battle.net",
+    "PUBG": "pubg.com",
+    "Genshin / Hoyoverse": "hoyoverse.com",
+    "Brawl Stars": "brawlstars.com",
+    "Clash Royale": "clashroyale.com",
+    "Clash of Clans": "clashofclans.com",
+    "Supercell": "supercell.com",
+    "Dota 2": "dota2.com",
+    "CS2": "counter-strike.net",
+    "Deadlock": "playdeadlock.com",
+    "Rockstar / GTA": "rockstargames.com",
+    "Ubisoft": "ubisoft.com",
+    "Chess": "chess.com",
     "Twitch": "twitch.tv",
     "Snapchat": "snapchat.com",
     "Telegram": "telegram.org",
@@ -57,8 +79,14 @@ _SOCIAL_CHAT_SERVICES = frozenset({
 })
 _SOCIAL_SCROLL_SERVICES = frozenset({"Instagram", "Reddit", "X / Twitter", "Meta / Facebook", "TikTok", "Pinterest"})
 _CHAT_SERVICES = frozenset({"WhatsApp", "Telegram", "Snapchat"})
-_GAMING_SERVICES = frozenset({"Steam", "Riot Games", "Epic Games", "Xbox / Game Pass", "PlayStation", "Discord"})
-_GAMING_STORE_SERVICES = frozenset({"Steam", "Xbox / Game Pass", "PlayStation", "Epic Games", "Riot Games"})
+_GAMING_SERVICES = frozenset({
+    "Steam", "Riot Games", "Epic Games", "Xbox / Game Pass", "PlayStation", "Discord",
+    "Valorant", "League of Legends", "Fortnite", "Rocket League", "Roblox", "Minecraft",
+    "Apex Legends", "EA Sports FC", "EA", "Call of Duty / Battle.net", "PUBG",
+    "Genshin / Hoyoverse", "Brawl Stars", "Clash Royale", "Clash of Clans",
+    "Supercell", "Dota 2", "CS2", "Deadlock", "Rockstar / GTA", "Ubisoft", "Chess",
+})
+_GAMING_STORE_SERVICES = frozenset({"Steam", "Xbox / Game Pass", "PlayStation", "Epic Games", "Riot Games", "EA", "Ubisoft"})
 _WORK_AI_SERVICES = frozenset({"GitHub", "AI / LLMs", "Zoom", "Slack"})
 _SYSTEM_SERVICES = frozenset({"Cloudflare", "AWS", "CDN", "Google", "Microsoft", "Apple / iCloud", "Samsung"})
 
@@ -344,6 +372,7 @@ def infer_device_activity(
     has_call_signal = False
     call_svc = "Call"
     has_any_recent_dns = len(recent_queries) > 0
+    gv_nodes_60s: set[str] = set()
 
     for q in recent_queries:
         ts = float(q.get("ts") or 0.0)
@@ -352,6 +381,8 @@ def infer_device_activity(
             continue
         dom = (q.get("domain") or "").lower().strip(".")
         svc = q.get("service") or ""
+        if age <= 60.0 and (dom == "googlevideo.com" or dom.endswith(".googlevideo.com")):
+            gv_nodes_60s.add(dom)
         if age <= 180.0:
             if svc in ("Zoom", "Discord", "WhatsApp") or dom in ("meet.google.com", "teams.microsoft.com"):
                 has_call_signal = True
@@ -379,11 +410,39 @@ def infer_device_activity(
             service=call_svc,
         )
 
-    # 4. Video Streaming
-    if freshest and freshest[1] in _VIDEO_SERVICES and (avg_dl_bps >= 700_000 or peak_dl_bps >= 2_500_000):
+    # 4. Video Streaming & Short-form Reels/Shorts
+    if freshest and freshest[1] == "Instagram" and (avg_dl_bps >= 700_000 or peak_dl_bps >= 2_000_000):
+        return _finish(
+            "stream:Instagram:Reels",
+            "Streaming",
+            "Instagram Reels / Video",
+            f"Video burst · ~{avg_dl_bps / 1e6:.1f} Mbps",
+            service="Instagram",
+        )
+
+    if freshest and freshest[1] in _VIDEO_SERVICES and (avg_dl_bps >= 600_000 or peak_dl_bps >= 2_000_000):
         _site, svc, _cat, _age = freshest
         eff = max(avg_dl_bps, peak_dl_bps * 0.55)
-        quality = "4K/UHD" if eff >= 12_000_000 else ("HD" if eff >= 3_000_000 else "SD")
+        if eff >= 15_000_000:
+            quality = "4K"
+        elif eff >= 4_500_000:
+            quality = "1080p+"
+        elif eff >= 1_800_000:
+            quality = "720p"
+        elif eff >= 600_000:
+            quality = "480p"
+        else:
+            quality = "144p-360p"
+
+        if svc == "YouTube" and len(gv_nodes_60s) >= 3:
+            return _finish(
+                "stream:YouTube:Shorts",
+                "Streaming",
+                "YouTube Shorts / Multi-stream",
+                f"{len(gv_nodes_60s)} video CDN nodes in 60s · ~{avg_dl_bps / 1e6:.1f} Mbps",
+                service="YouTube",
+                quality="Shorts / Multi",
+            )
         if svc == "TikTok":
             label = "Watching TikTok"
             key = "stream:TikTok"
@@ -454,7 +513,7 @@ def infer_device_activity(
         avg_pps >= 20 or avg_dl_bps >= 120_000 or peak_dl_bps >= 350_000
     ):
         svc = freshest[1]
-        label = "On Discord" if svc == "Discord" else f"Gaming ({svc})"
+        label = "On Discord" if svc == "Discord" else f"Playing {svc}"
         return _finish(
             f"game:{svc}",
             "Gaming",

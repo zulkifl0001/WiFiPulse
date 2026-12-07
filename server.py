@@ -386,6 +386,11 @@ async def post_device_dns_block(mac: str, body: DnsBlockBody) -> dict[str, Any]:
     return await asyncio.to_thread(monitor.set_dns_block, mac, body.blocked)
 
 
+@app.post("/api/devices/kick-all")
+async def post_devices_kick_all(body: KickBody) -> dict[str, Any]:
+    return await asyncio.to_thread(monitor.kick_all_devices, body.duration_sec)
+
+
 @app.post("/api/devices/{mac}/kick")
 async def post_device_kick(mac: str, body: KickBody) -> dict[str, Any]:
     return await asyncio.to_thread(monitor.kick_device, mac, body.duration_sec)
@@ -404,6 +409,11 @@ async def post_device_unban(mac: str) -> dict[str, Any]:
 @app.post("/api/demo/devices/{mac}/dns-block")
 async def post_demo_device_dns_block(mac: str, body: DnsBlockBody) -> dict[str, Any]:
     return demo_preview.set_dns_block(mac, body.blocked)
+
+
+@app.post("/api/demo/devices/kick-all")
+async def post_demo_devices_kick_all(body: KickBody) -> dict[str, Any]:
+    return demo_preview.kick_all_devices(body.duration_sec)
 
 
 @app.post("/api/demo/devices/{mac}/kick")

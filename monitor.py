@@ -169,6 +169,7 @@ class NetworkMonitor:
         self._local_mac: str | None = None
         self._router_dhcp_dns_raw: str = ""
         self._strict_dns_active: bool = False
+        self._auto_reverted_for_sleep: bool = False
         self._rekeyed_ip_macs: set[tuple[str, str]] = set()
         self._dns_feed: deque[dict[str, Any]] = deque(maxlen=200)
         self._last_visit_ts: dict[tuple[str, str], float] = {}
@@ -345,10 +346,11 @@ class NetworkMonitor:
 
     def set_router_lan_dns(self, mode: str | bool) -> dict[str, Any]:
         if isinstance(mode, bool):
-            norm_mode = "fallback" if mode else "default"
+            norm_mode = "strict" if mode else "default"
         else:
             norm_mode = (mode or "default").strip().lower()
 
+        self._auto_reverted_for_sleep = False
         bind_ip = self.dns_server.bind_ip
         reserved = False
         ok = False
@@ -377,6 +379,8 @@ class NetworkMonitor:
                 self._strict_dns_active = False
         elif norm_mode == "strict":
             ok, actual, err = self.router.set_lan_dhcp_dns(bind_ip, "")
+            if not ok:
+                ok, actual, err = self.router.set_lan_dhcp_dns(bind_ip, bind_ip)
             if ok:
                 self._strict_dns_active = True
         else:
@@ -388,6 +392,37 @@ class NetworkMonitor:
             self._router_dhcp_dns_raw = actual
         info = self._dhcp_dns_info()
         return {"ok": ok, "reserved": reserved, "error": err, **info}
+
+    def revert_router_dns_if_pointing_here(self, for_sleep: bool = False) -> bool:
+        """Restore router LAN DHCP DNS to 8.8.8.8, 1.1.1.1 if currently pointing to this PC."""
+        info = self._dhcp_dns_info()
+        if not (self._strict_dns_active or info.get("pointing_to_this_pc")):
+            return False
+        try:
+            ok, actual, _ = self.router.set_lan_dhcp_dns("8.8.8.8", "1.1.1.1")
+            if ok:
+                if actual:
+                    self._router_dhcp_dns_raw = actual
+                else:
+                    self._router_dhcp_dns_raw = "8.8.8.8,1.1.1.1"
+                self._strict_dns_active = False
+                if for_sleep:
+                    self._auto_reverted_for_sleep = True
+                return True
+        except Exception:
+            pass
+        return False
+
+    def restore_lan_dns_on_wake(self) -> bool:
+        """Re-apply strict LAN DNS after Windows wakes if we auto-reverted before sleep."""
+        if not self._auto_reverted_for_sleep:
+            return False
+        self._auto_reverted_for_sleep = False
+        try:
+            res = self.set_router_lan_dns("strict")
+            return bool(res.get("ok"))
+        except Exception:
+            return False
 
     def set_router(self, new_router: RouterAdapter) -> None:
         """Hot-swap the active router adapter (e.g. Universal Mode -> TP-Link Mode)."""
@@ -403,11 +438,19 @@ class NetworkMonitor:
     def _sync_dns_blocked_ips(self) -> None:
         local_ip = self._devices.get(self._local_mac, {}).get("ip", "") if self._local_mac else ""
         blocked_ips: set[str] = set()
+        now = time.time()
         for mac, info in self._dns_blocked.items():
             if mac == self._local_mac:
                 continue
             dev = self._devices.get(mac)
             ip = (dev.get("ip") if dev else None) or info.get("ip", "")
+            if ip and ip != local_ip and ip != self.router.host and ip != "127.0.0.1":
+                blocked_ips.add(ip)
+        for mac, until in list(self._kicking_until.items()):
+            if until <= now or mac == self._local_mac:
+                continue
+            dev = self._devices.get(mac)
+            ip = dev.get("ip", "") if dev else ""
             if ip and ip != local_ip and ip != self.router.host and ip != "127.0.0.1":
                 blocked_ips.add(ip)
         self.dns_server.set_blocked_ips(blocked_ips)
@@ -445,7 +488,8 @@ class NetworkMonitor:
         t = self._kick_timers.pop(mac, None)
         if t is not None:
             t.cancel()
-        self._kicking_until.pop(mac, None)
+        if self._kicking_until.pop(mac, None) is not None:
+            self._sync_dns_blocked_ips()
 
     def ban_device(self, mac: str) -> dict[str, Any]:
         clean_mac, err = self._validate_target_mac(mac)
@@ -484,7 +528,7 @@ class NetworkMonitor:
             if native_res.get("ok"):
                 self._kicking_until[clean_mac] = time.time() + float(native_res.get("kicking_sec") or 5)
             return native_res
-        dur = max(5, min(300, int(duration_sec)))
+        dur = max(1, min(300, int(duration_sec)))
         self._cancel_kick_timer(clean_mac)
         dev = self._devices.get(clean_mac, {})
         name = str(dev.get("nickname") or dev.get("hostname") or "Device")
@@ -492,22 +536,108 @@ class NetworkMonitor:
         if not res.get("ok"):
             return res
         self._router_banned[clean_mac] = {"mac": clean_mac, "name": name}
+        self._last_ban_poll = time.time()
         self._kicking_until[clean_mac] = time.time() + dur
+        self._sync_dns_blocked_ips()
 
         def _auto_unban() -> None:
-            self._kick_timers.pop(clean_mac, None)
-            self._kicking_until.pop(clean_mac, None)
             try:
-                self.router.unban_device(clean_mac)
-                self._router_banned.pop(clean_mac, None)
-            except Exception:
-                pass
+                for attempt in range(3):
+                    try:
+                        ures = self.router.unban_device(clean_mac)
+                        if ures.get("ok"):
+                            self._router_banned.pop(clean_mac, None)
+                            self._last_ban_poll = time.time()
+                            break
+                    except Exception:
+                        pass
+                    if attempt < 2:
+                        time.sleep(1.5)
+            finally:
+                self._kick_timers.pop(clean_mac, None)
+                self._kicking_until.pop(clean_mac, None)
+                self._sync_dns_blocked_ips()
 
         timer = threading.Timer(float(dur), _auto_unban)
         timer.daemon = True
         self._kick_timers[clean_mac] = timer
         timer.start()
         return {"ok": True, "mac": clean_mac, "kicking_sec": dur}
+
+    def kick_all_devices(self, duration_sec: int = 10) -> dict[str, Any]:
+        if not self.router.capabilities.access_control:
+            return {"ok": False, "error": "Router kick is not supported in Universal LAN Mode"}
+        dur = max(1, min(300, int(duration_sec)))
+        now = time.time()
+        items: list[tuple[str, str]] = []
+        name_by_mac: dict[str, str] = {}
+        for dev in list(self._devices.values()):
+            if not dev.get("is_online"):
+                continue
+            raw_mac = str(dev.get("mac") or "")
+            clean_mac, err = self._validate_target_mac(raw_mac)
+            if err:
+                continue
+            if clean_mac in self._router_banned and self._kicking_until.get(clean_mac, 0.0) <= now:
+                continue
+            name = str(dev.get("nickname") or dev.get("hostname") or "Device")
+            items.append((clean_mac, name))
+            name_by_mac[clean_mac] = name
+
+        if not items:
+            return {"ok": False, "error": "No other online devices to reconnect"}
+
+        for clean_mac, _ in items:
+            self._cancel_kick_timer(clean_mac)
+
+        res = self.router.ban_devices_batch(items)
+        if not res.get("ok"):
+            errs = res.get("errors") or []
+            return {"ok": False, "error": errs[0] if errs else "Failed to block devices on router"}
+
+        banned_macs: list[str] = list(res.get("banned") or [])
+        expiry = time.time() + dur
+        for clean_mac in banned_macs:
+            self._router_banned[clean_mac] = {"mac": clean_mac, "name": name_by_mac.get(clean_mac, "Device")}
+            self._kicking_until[clean_mac] = expiry
+        self._last_ban_poll = time.time()
+        self._sync_dns_blocked_ips()
+
+        def _auto_unban_batch() -> None:
+            pending = [m for m in banned_macs if m in self._kicking_until]
+            try:
+                for attempt in range(3):
+                    if not pending:
+                        break
+                    try:
+                        ures = self.router.unban_devices_batch(pending)
+                        unbanned_now = set(ures.get("unbanned") or [])
+                        for um in unbanned_now:
+                            self._router_banned.pop(um, None)
+                            self._kicking_until.pop(um, None)
+                        if ures.get("ok"):
+                            for um in pending:
+                                self._router_banned.pop(um, None)
+                                self._kicking_until.pop(um, None)
+                            self._last_ban_poll = time.time()
+                            break
+                        pending = [m for m in pending if m not in unbanned_now]
+                    except Exception:
+                        pass
+                    if attempt < 2 and pending:
+                        time.sleep(1.5)
+            finally:
+                for m in banned_macs:
+                    self._kick_timers.pop(m, None)
+                    self._kicking_until.pop(m, None)
+                self._sync_dns_blocked_ips()
+
+        timer = threading.Timer(float(dur), _auto_unban_batch)
+        timer.daemon = True
+        for clean_mac in banned_macs:
+            self._kick_timers[clean_mac] = timer
+        timer.start()
+        return {"ok": True, "count": len(banned_macs), "macs": banned_macs, "kicking_sec": dur}
 
     def get_device_activity(self, mac: str) -> dict[str, Any]:
         clean_mac = mac.replace("-", ":").upper().strip()
@@ -712,19 +842,7 @@ class NetworkMonitor:
                 await self._task
             except asyncio.CancelledError:
                 pass
-        if self._strict_dns_active or self._dhcp_dns_info().get("mode") == "strict":
-            try:
-                ok, actual, _ = await asyncio.to_thread(
-                    self.router.set_lan_dhcp_dns, settings.router_host, "8.8.8.8"
-                )
-                if not ok:
-                    ok, actual, _ = await asyncio.to_thread(
-                        self.router.set_lan_dhcp_dns, "8.8.8.8", "1.1.1.1"
-                    )
-                if ok and actual:
-                    self._router_dhcp_dns_raw = actual
-            except Exception:
-                pass
+        await asyncio.to_thread(self.revert_router_dns_if_pointing_here, False)
         await self.dns_server.stop()
         self.connections_tracker.close()
         await asyncio.to_thread(self.router.logout)

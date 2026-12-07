@@ -39,7 +39,13 @@ shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 
 WM_NULL = 0x0000
 WM_DESTROY = 0x0002
+WM_QUERYENDSESSION = 0x0011
+WM_ENDSESSION = 0x0016
 WM_COMMAND = 0x0111
+WM_POWERBROADCAST = 0x0218
+PBT_APMSUSPEND = 0x0004
+PBT_APMRESUMESUSPEND = 0x0007
+PBT_APMRESUMEAUTOMATIC = 0x0012
 WM_LBUTTONUP = 0x0202
 WM_LBUTTONDBLCLK = 0x0203
 WM_RBUTTONUP = 0x0205
@@ -292,12 +298,35 @@ def main() -> None:
         user32.PostMessageW(hwnd, WM_NULL, 0, 0)
         user32.DestroyMenu(menu)
 
+    def _revert_dns_bounded(for_sleep: bool) -> None:
+        t = threading.Thread(
+            target=monitor.revert_router_dns_if_pointing_here,
+            args=(for_sleep,),
+            daemon=True,
+        )
+        t.start()
+        t.join(timeout=2.5)
+
     def _wnd_proc(hwnd: wintypes.HWND, msg: int, wparam: int, lparam: int) -> int:
         if msg == wm_taskbar_created:
             _update_tray(NIM_ADD)
             return 0
         if msg == WM_SYNC_ICON:
             _update_tray(NIM_MODIFY)
+            return 0
+        if msg == WM_POWERBROADCAST:
+            if wparam == PBT_APMSUSPEND:
+                _revert_dns_bounded(True)
+                return 1
+            if wparam in (PBT_APMRESUMESUSPEND, PBT_APMRESUMEAUTOMATIC):
+                threading.Thread(target=monitor.restore_lan_dns_on_wake, daemon=True).start()
+                return 1
+        if msg == WM_QUERYENDSESSION:
+            _revert_dns_bounded(False)
+            return 1
+        if msg == WM_ENDSESSION and wparam:
+            _revert_dns_bounded(False)
+            uvi_server.should_exit = True
             return 0
         if msg == WM_TRAYICON:
             event = lparam & 0xFFFF
@@ -318,6 +347,7 @@ def main() -> None:
             elif cmd == ID_AUTOSTART:
                 _set_autostart(not _is_autostart_enabled())
             elif cmd == ID_QUIT:
+                _revert_dns_bounded(False)
                 nid = NOTIFYICONDATAW()
                 nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
                 nid.hWnd = hwnd

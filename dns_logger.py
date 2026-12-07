@@ -28,11 +28,34 @@ _SERVICE_RULES: list[tuple[tuple[str, ...], str]] = [
     (("vidaahub.com",), "Smart TV (VIDAA)"),
     (("spotify.com", "scdn.co", "spotifycdn.com"), "Spotify"),
     (("discord.com", "discordapp.com", "discord.gg", "discordapp.net", "discord.media"), "Discord"),
+    (("playdeadlock.com", "deadlock.valve.net", "deadlock-api.com", "tracklock.gg", "statlocker.gg", "deadlocktracker.gg", "deadlock.gg"), "Deadlock"),
     (("steampowered.com", "steamcommunity.com", "steamcontent.com", "steamstatic.com", "valvesoftware.com", "steamserver.net"), "Steam"),
     (("gamepass.com", "xboxlive.com", "xbox.com"), "Xbox / Game Pass"),
     (("playstation.com", "playstation.net", "sonyentertainmentnetwork.com"), "PlayStation"),
+    # Specific multiplayer games (placed before generic publisher/platform rules)
+    (("playvalorant.com", "valorant.com", "riot-geo.pas.si.riotgames.com"), "Valorant"),
+    (("leagueoflegends.com", "lolesports.com"), "League of Legends"),
+    (("riotgames.com", "riotcdn.net", "pvp.net"), "Riot Games"),
+    (("fortnite.com", "fn.gg"), "Fortnite"),
+    (("rocketleague.com", "psyonix.com"), "Rocket League"),
     (("epicgames.com", "unrealengine.com"), "Epic Games"),
-    (("riotgames.com", "riotcdn.net", "leagueoflegends.com", "valorant.com"), "Riot Games"),
+    (("roblox.com", "rbxcdn.com", "robloxlabs.com"), "Roblox"),
+    (("minecraft.net", "mojang.com", "minecraftservices.com", "xboxlive.minecraft.net"), "Minecraft"),
+    (("r5prod-st.respawn.com", "apexlegends.com", "respawn.com"), "Apex Legends"),
+    (("easports.com", "fut.ea.com", "utas.fut.ea.com", "easportsfc.com"), "EA Sports FC"),
+    (("ea.com", "origin.com"), "EA"),
+    (("callofduty.com", "demonware.net", "activision.com", "blizzard.com", "battle.net", "bnet-cms-us.akamaized.net"), "Call of Duty / Battle.net"),
+    (("pubg.com", "pubgmobile.com", "igamecj.com", "krafton.com", "proximabeta.com"), "PUBG"),
+    (("hoyoverse.com", "mihoyo.com", "yuanshen.com", "genshinimpact.com", "honkaistarrail.com"), "Genshin / Hoyoverse"),
+    (("brawlstars.com", "brawlstarsgame.com"), "Brawl Stars"),
+    (("clashroyale.com", "clashroyaleapp.com"), "Clash Royale"),
+    (("clashofclans.com",), "Clash of Clans"),
+    (("supercell.com", "supercellid.com"), "Supercell"),
+    (("dota2.com",), "Dota 2"),
+    (("counter-strike.net",), "CS2"),
+    (("rockstargames.com", "rsg.sc", "socialclub.rockstargames.com"), "Rockstar / GTA"),
+    (("ubisoft.com", "ubi.com", "ubisoftconnect.com"), "Ubisoft"),
+    (("chess.com", "lichess.org"), "Chess"),
     (("twitch.tv", "ttvnw.net", "jtvnw.net"), "Twitch"),
     (("snapchat.com", "sc-cdn.net"), "Snapchat"),
     (("telegram.org", "t.me"), "Telegram"),
@@ -54,11 +77,48 @@ _SERVICE_RULES: list[tuple[tuple[str, ...], str]] = [
 ]
 
 
+GAME_SERVICES: frozenset[str] = frozenset({
+    "Valorant",
+    "League of Legends",
+    "Riot Games",
+    "Fortnite",
+    "Rocket League",
+    "Epic Games",
+    "Roblox",
+    "Minecraft",
+    "Apex Legends",
+    "EA Sports FC",
+    "EA",
+    "Call of Duty / Battle.net",
+    "PUBG",
+    "Genshin / Hoyoverse",
+    "Brawl Stars",
+    "Clash Royale",
+    "Clash of Clans",
+    "Supercell",
+    "Dota 2",
+    "CS2",
+    "Deadlock",
+    "Rockstar / GTA",
+    "Ubisoft",
+    "Chess",
+    "Steam",
+    "Xbox / Game Pass",
+    "PlayStation",
+})
+
+
 def classify_domain(domain: str) -> str:
     """Map a domain or PTR hostname to a friendly service name or root domain."""
     d = domain.lower().strip(".")
     if not d:
         return "Unknown"
+    if "glz-" in d and "pvp.net" in d:
+        return "Valorant"
+    if "fortnite" in d and "epicgames.com" in d:
+        return "Fortnite"
+    if "deadlock" in d and ("valve" in d or "steam" in d):
+        return "Deadlock"
     for suffixes, label in _SERVICE_RULES:
         for s in suffixes:
             if d == s or d.endswith("." + s):

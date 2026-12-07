@@ -124,6 +124,15 @@ def _parse_lsof_tcp(out: str) -> list[tuple[str, str, int, str]]:
     return rows
 
 
+_LOCAL_GAME_PROCESSES: dict[str, str] = {
+    "project8.exe": "Deadlock",
+    "deadlock.exe": "Deadlock",
+    "cs2.exe": "CS2",
+    "dota2.exe": "Dota 2",
+    "valorant-win64-shipping.exe": "Valorant",
+}
+
+
 def _classify_ip_prefix(ip: str) -> str:
     parts = ip.split(".")
     if len(parts) != 4:
@@ -217,6 +226,7 @@ class LocalConnectionsTracker:
                     if remote_ip.startswith(("0.", "127.")) or remote_ip == settings.router_host or remote_port == 0:
                         continue
                     host, service = self._resolve_ip(remote_ip)
+                    service = _LOCAL_GAME_PROCESSES.get(proc.lower(), service)
                     key = (proc, service, host, remote_port)
                     entry = grouped.get(key)
                     if entry is None:
@@ -269,6 +279,7 @@ class LocalConnectionsTracker:
 
             proc = pid_names.get(int(row.dwOwningPid), f"PID {row.dwOwningPid}")
             host, service = self._resolve_ip(remote_ip)
+            service = _LOCAL_GAME_PROCESSES.get(proc.lower(), service)
             key = (proc, service, host, remote_port)
             entry = grouped.get(key)
             if entry is None:

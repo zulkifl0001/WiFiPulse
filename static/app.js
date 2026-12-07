@@ -476,14 +476,14 @@
       bandEl.className = "badge dev-band " + (d.band === "5GHz" ? "badge-5g" : d.band === "LAN" ? "badge-lan" : "badge-24g");
 
       const dnsEl = tr.querySelector(".dev-dns");
-      if (d.router_banned) {
+      if (d.is_kicking) {
+        dnsEl.textContent = "Reconnecting...";
+        dnsEl.className = "badge dev-dns badge-danger";
+        dnsEl.title = "Temporarily disconnected to reset Wi-Fi / DHCP session";
+      } else if (d.router_banned) {
         dnsEl.textContent = "Banned";
         dnsEl.className = "badge dev-dns badge-danger";
         dnsEl.title = "Blocked by router Access Control Blacklist";
-      } else if (d.is_kicking) {
-        dnsEl.textContent = "Kicking...";
-        dnsEl.className = "badge dev-dns badge-danger";
-        dnsEl.title = "Temporarily blocked to drop connection";
       } else if (d.dns_blocked) {
         dnsEl.textContent = "DNS Blocked";
         dnsEl.className = "badge dev-dns badge-danger";
@@ -1188,7 +1188,8 @@
 
     const ds = state.dns_status || {};
     const rd = ds.router_dhcp_dns || {};
-    $("dns-bind-hint").textContent = privacyMode ? "this PC's LAN IP" : (ds.bind_ip || "your PC's LAN IP");
+    const bindHintEl = $("dns-bind-hint");
+    if (bindHintEl) bindHintEl.textContent = privacyMode ? "this PC's LAN IP" : (ds.bind_ip || "your PC's LAN IP");
 
     const dnsSel = $("router-dns-select");
     if (dnsSel) {
@@ -1230,6 +1231,7 @@
       }
     }
     if (typeof renderBlockedPanel === "function") renderBlockedPanel(state);
+    if (typeof updateKickAllButton === "function") updateKickAllButton(state);
 
     // Radios cards
     const rg = $("radios-grid");
@@ -1708,6 +1710,19 @@
     if (fn) await fn();
   });
 
+  function updateKickAllButton(state) {
+    const btn = $("btn-kick-all");
+    if (!btn) return;
+    const canBan = Boolean(state?.access_control?.router_ban_supported);
+    btn.classList.toggle("hidden", !canBan);
+    if (!canBan) return;
+    const devs = state?.devices || [];
+    const targets = devs.filter((d) => d.is_online && !d.is_this_pc && !(d.router_banned && !d.is_kicking));
+    const anyKicking = devs.some((d) => d.is_kicking);
+    btn.disabled = anyKicking || targets.length === 0;
+    btn.textContent = anyKicking ? "Reconnecting All..." : "Quick Reconnect All (10s)";
+  }
+
   function updateDetailAccessBar(dev) {
     const bar = $("detail-access-bar");
     if (!bar) return;
@@ -1724,6 +1739,12 @@
     if (dnsBtn) {
       dnsBtn.textContent = dev.dns_blocked ? "Unblock DNS" : "DNS Block";
       dnsBtn.className = `btn btn-sm ${dev.dns_blocked ? "btn-secondary" : "btn-danger"}`;
+    }
+    const quickKickBtn = $("btn-dev-quick-kick");
+    if (quickKickBtn) {
+      quickKickBtn.classList.toggle("hidden", !canBan);
+      quickKickBtn.disabled = Boolean(dev.router_banned || dev.is_kicking);
+      quickKickBtn.textContent = dev.is_kicking ? "Reconnecting..." : "Quick Reconnect (10s)";
     }
     const kickBtn = $("btn-dev-kick");
     if (kickBtn) {
@@ -1853,6 +1874,45 @@
       msg,
       "Block DNS",
       () => callAccessEndpoint(dev.mac, "dns-block", { blocked: true })
+    );
+  });
+
+  $("btn-kick-all")?.addEventListener("click", () => {
+    const devs = latestState?.devices || [];
+    const targets = devs.filter((d) => d.is_online && !d.is_this_pc && !(d.router_banned && !d.is_kicking));
+    if (targets.length === 0) return;
+    showConfirmDialog(
+      "Quick Reconnect All Devices (10s)",
+      `Cut internet & DNS for all ${targets.length} other online device(s) (excluding This PC) for 10 seconds to drop active connections/streams, then automatically restore everyone?`,
+      "Reconnect All (10s)",
+      async () => {
+        try {
+          const res = await fetch(`${apiPrefix()}/devices/kick-all`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ duration_sec: 10 }),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) {
+            window.alert(data.error || data.detail || "Quick Reconnect All failed.");
+          }
+        } catch (err) {
+          window.alert(`Quick Reconnect All failed: ${err}`);
+        }
+      }
+    );
+  });
+
+  $("btn-dev-quick-kick")?.addEventListener("click", () => {
+    const dev = latestState?.devices?.find((d) => d.mac === selectedMac);
+    if (!dev || dev.is_this_pc) return;
+    const disp = maskDevice(dev).display_name;
+    const macDisp = maskDevice(dev).mac_display || dev.mac;
+    showConfirmDialog(
+      "Quick Reconnect (10s)",
+      `Cut internet & DNS for ${disp} (${macDisp}) for 10 seconds to drop active connections/streams, then automatically restore access?`,
+      "Quick Reconnect (10s)",
+      () => callAccessEndpoint(dev.mac, "kick", { duration_sec: 10 })
     );
   });
 
