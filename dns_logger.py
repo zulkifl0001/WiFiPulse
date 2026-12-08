@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import socket
 import struct
+import sys
 import time
 from collections import OrderedDict
 from typing import Any, Callable
@@ -17,19 +18,19 @@ _OPT_OUT_CANARIES = frozenset({
 })
 
 _SERVICE_RULES: list[tuple[tuple[str, ...], str]] = [
-    (("youtube.com", "googlevideo.com", "ytimg.com", "youtu.be", "youtubei.googleapis.com"), "YouTube"),
-    (("instagram.com", "cdninstagram.com"), "Instagram"),
+    (("youtube.com", "googlevideo.com", "ytimg.com", "youtu.be", "youtubei.googleapis.com", "yt3.ggpht.com", "yt4.ggpht.com"), "YouTube"),
+    (("instagram.com", "cdninstagram.com", "ig.me", "igcdn.com", "igsonar.com"), "Instagram"),
     (("whatsapp.com", "whatsapp.net"), "WhatsApp"),
     (("facebook.com", "fbcdn.net", "fbsbx.com", "meta.com"), "Meta / Facebook"),
     (("tiktok.com", "tiktokv.com", "tiktokcdn.com", "musical.ly", "byteoversea.com"), "TikTok"),
-    (("netflix.com", "nflxvideo.net", "nflximg.net", "nflximg.com", "nflxso.net"), "Netflix"),
+    (("netflix.com", "nflxvideo.net", "nflximg.net", "nflximg.com", "nflxso.net", "netflix.net", "nflxext.com"), "Netflix"),
     (("disneyplus.com", "bamgrid.com", "dssott.com", "hulu.com"), "Disney+ / Hulu"),
     (("amazonvideo.com", "primevideo.com", "aiv-cdn.net"), "Prime Video"),
     (("vidaahub.com",), "Smart TV (VIDAA)"),
     (("spotify.com", "scdn.co", "spotifycdn.com"), "Spotify"),
     (("discord.com", "discordapp.com", "discord.gg", "discordapp.net", "discord.media"), "Discord"),
     (("playdeadlock.com", "deadlock.valve.net", "deadlock-api.com", "tracklock.gg", "statlocker.gg", "deadlocktracker.gg", "deadlock.gg"), "Deadlock"),
-    (("steampowered.com", "steamcommunity.com", "steamcontent.com", "steamstatic.com", "valvesoftware.com", "steamserver.net"), "Steam"),
+    (("steampowered.com", "steamcommunity.com", "steamcontent.com", "steamstatic.com", "valvesoftware.com", "steamserver.net", "valve.net", "steamconnecttest.com"), "Steam"),
     (("gamepass.com", "xboxlive.com", "xbox.com"), "Xbox / Game Pass"),
     (("playstation.com", "playstation.net", "sonyentertainmentnetwork.com"), "PlayStation"),
     # Specific multiplayer games (placed before generic publisher/platform rules)
@@ -59,19 +60,43 @@ _SERVICE_RULES: list[tuple[tuple[str, ...], str]] = [
     (("twitch.tv", "ttvnw.net", "jtvnw.net"), "Twitch"),
     (("snapchat.com", "sc-cdn.net"), "Snapchat"),
     (("telegram.org", "t.me"), "Telegram"),
+    (("imoim.net", "imo.im", "imolive2.com"), "imo"),
+    (("linkedin.com", "licdn.com"), "LinkedIn"),
+    (("autodesk.com", "autodesk360.com"), "Autodesk / Fusion 360"),
+    (("yemeksepeti.com", "fd-api.com", "dhmedia.io", "deliveryhero.net", "deliveryhero.io", "usehurrier.com"), "Yemeksepeti / Delivery Hero"),
+    (("trendyol.com", "tgoapps.com", "tgoapis.com", "dsmcdn.com"), "Trendyol"),
+    (("getir.com", "getirapi.com"), "Getir"),
+    (("migros.com.tr", "migrosone.com"), "Migros"),
+    (("hepsiburada.com", "hepsifinansman.com"), "Hepsiburada"),
+    (("careem.com", "careemapis.com", "careem-engineering.com"), "Careem"),
+    (("isbank.com.tr",), "İş Bankası"),
+    (("ziraatbank.com.tr",), "Ziraat Bankası"),
+    (("bumble.com", "bumbcdn.com"), "Bumble"),
+    (("tinder.com", "gotinder.com"), "Tinder"),
+    (("tailscale.com", "tailscale.io"), "Tailscale VPN"),
+    (("proton.me", "proton.ch", "protonvpn.com"), "Proton"),
+    (("jellyfin.org",), "Jellyfin"),
+    (("duolingo.com",), "Duolingo"),
+    (("mangadex.org",), "MangaDex"),
+    (("ftscrt.com",), "FatSecret"),
+    (("uber.com",), "Uber"),
+    (("fiverr.com",), "Fiverr"),
+    (("shazam.com",), "Shazam"),
+    (("fandom.com",), "Fandom"),
+    (("p4p.arenabg.com", "exodus.desync.com", "open.free-tracker.ga", "tracker.0x7c0.com", "tracker.tamersunion.org", "opentracker.io"), "BitTorrent / P2P"),
     (("pinterest.com", "pinimg.com"), "Pinterest"),
     (("amazon.com", "media-amazon.com"), "Amazon"),
     (("apple.com", "icloud.com", "icloud-content.com", "mzstatic.com", "aaplimg.com", "cdn-apple.com"), "Apple / iCloud"),
-    (("samsung.com", "samsungcloud.com", "samsungapps.com", "samsungelectronics.com", "ospserver.net"), "Samsung"),
-    (("google.com", "googleapis.com", "gstatic.com", "googleusercontent.com", "1e100.net", "gvt1.com", "gvt2.com"), "Google"),
-    (("microsoft.com", "windows.com", "windowsupdate.com", "live.com", "office.com", "msftconnecttest.com", "msecnd.net", "azure.com", "msn.com"), "Microsoft"),
+    (("samsung.com", "samsungcloud.com", "samsungapps.com", "samsungelectronics.com", "ospserver.net", "samsungosp.com", "sbixby.com", "bixbyllm.com", "hiyaapi.com", "game-mode.net"), "Samsung"),
+    (("google.com", "googleapis.com", "gstatic.com", "googleusercontent.com", "1e100.net", "gvt1.com", "gvt2.com", "ggpht.com", "googlezip.net", "withgoogle.com", "adtrafficquality.google"), "Google"),
+    (("microsoft.com", "windows.com", "windowsupdate.com", "live.com", "office.com", "office.net", "office365.com", "cloud.microsoft", "sfx.ms", "azureedge.net", "msedge.net", "footprintdns.com", "azure.net", "exp-tas.com", "xboxservices.com", "msftconnecttest.com", "msecnd.net", "azure.com", "msn.com"), "Microsoft"),
     (("github.com", "githubusercontent.com", "githubassets.com"), "GitHub"),
-    (("openai.com", "chatgpt.com", "anthropic.com", "claude.ai", "gemini.google.com", "perplexity.ai"), "AI / LLMs"),
+    (("openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com", "anthropic.com", "claude.ai", "gemini.google.com", "perplexity.ai"), "AI / LLMs"),
     (("zoom.us", "zoom.com"), "Zoom"),
     (("slack.com", "slack-edge.com"), "Slack"),
     (("cloudflare.com", "cloudflare-dns.com", "cloudflareinsights.com"), "Cloudflare"),
-    (("amazonaws.com", "cloudfront.net", "awsstatic.com"), "AWS"),
-    (("akamai.net", "akamaized.net", "akamaitechnologies.com", "fastly.net", "edgecastcdn.net"), "CDN"),
+    (("amazonaws.com", "cloudfront.net", "awsstatic.com", "awsglobalaccelerator.com"), "AWS"),
+    (("akamai.net", "akamaized.net", "akamaitechnologies.com", "fastly.net", "edgecastcdn.net", "b-cdn.net", "bunnyinfra.net", "jsdelivr.net"), "CDN"),
     (("reddit.com", "redd.it", "redditmedia.com", "redditstatic.com"), "Reddit"),
     (("x.com", "twitter.com", "twimg.com"), "X / Twitter"),
 ]
@@ -119,6 +144,16 @@ def classify_domain(domain: str) -> str:
         return "Fortnite"
     if "deadlock" in d and ("valve" in d or "steam" in d):
         return "Deadlock"
+    if "instagram" in d and (d.endswith(".fbcdn.net") or d.endswith(".facebook.com")):
+        return "Instagram"
+    if "whatsapp" in d and (d.endswith(".fbcdn.net") or d.endswith(".facebook.com")):
+        return "WhatsApp"
+    if d.startswith(("google.com.", "www.google.com.", "google.co.", "www.google.co.")):
+        return "Google"
+    if "jumpg" in d and d.endswith("tokyo-cdn.com"):
+        return "MANGA Plus"
+    if d.startswith("tracker.") or ".tracker." in d:
+        return "BitTorrent / P2P"
     for suffixes, label in _SERVICE_RULES:
         for s in suffixes:
             if d == s or d.endswith("." + s):
@@ -238,6 +273,30 @@ def _build_sinkhole_reply(query_pkt: bytes, qtype: int) -> bytes:
     return header + question + answer
 
 
+def _build_a_reply(query_pkt: bytes, ipv4_str: str, qtype: int, ttl: int = 60) -> bytes:
+    """Build an authoritative IPv4 A reply (or NOERROR NODATA for AAAA/HTTPS)."""
+    if len(query_pkt) < 12:
+        return b""
+    txid, flags, qdcount = struct.unpack("!HHH", query_pkt[:6])
+    rd = flags & 0x0100
+    resp_flags = 0x8480 | rd  # QR=1, AA=1, RA=1, RCODE=0 (NOERROR)
+    offset = _question_end_offset(query_pkt, qdcount)
+    question = query_pkt[12:offset]
+
+    ancount = 0
+    answer = b""
+    if qdcount >= 1 and qtype == 1:
+        try:
+            ip_bytes = socket.inet_aton(ipv4_str)
+            ancount = 1
+            answer = struct.pack("!HHHIH", 0xC00C, 1, 1, max(5, int(ttl)), 4) + ip_bytes
+        except OSError:
+            pass
+
+    header = struct.pack("!HHHHHH", txid, resp_flags, qdcount, ancount, 0, 0)
+    return header + question + answer
+
+
 def parse_dns_answers_ipv4(packet: bytes) -> list[str]:
     """Extract returned IPv4 A-record addresses from a raw DNS response."""
     if len(packet) < 12:
@@ -300,12 +359,14 @@ class LocalDNSServer:
         bind_ip: str,
         port: int = 53,
         upstreams: tuple[str, ...] = ("8.8.8.8", "1.1.1.1"),
-        on_query: Callable[[float, str, str, int, str], None] | None = None,
+        on_query: Callable[[float, str, str, int, str, str], None] | None = None,
+        filter_check: Callable[[str, str], str | None] | None = None,
     ) -> None:
         self.bind_ip = bind_ip
         self.port = port
         self.upstreams = upstreams or ("8.8.8.8", "1.1.1.1")
         self.on_query = on_query
+        self.filter_check = filter_check
 
         self._transport: asyncio.DatagramTransport | None = None
         self._tcp_server: asyncio.AbstractServer | None = None
@@ -316,12 +377,21 @@ class LocalDNSServer:
         self.total_queries = 0
         self.canary_blocks = 0
         self.blocked_queries = 0
+        self.ad_blocked_queries = 0
         self.lan_clients: set[str] = set()
         self._blocked_ips: set[str] = set()
+        self._local_records: dict[str, str] = {}
         self._ip_to_domain: OrderedDict[str, tuple[str, float]] = OrderedDict()
 
     def set_blocked_ips(self, ips: set[str]) -> None:
         self._blocked_ips = {ip.strip() for ip in ips if ip and ip.strip()}
+
+    def set_local_records(self, records: dict[str, str]) -> None:
+        self._local_records = {
+            k.lower().strip("."): v.strip()
+            for k, v in (records or {}).items()
+            if k and k.strip(".") and v and v.strip()
+        }
 
     def lookup_ip(self, ip: str) -> str | None:
         entry = self._ip_to_domain.get(ip)
@@ -336,6 +406,7 @@ class LocalDNSServer:
             "total_queries": self.total_queries,
             "canary_blocks": self.canary_blocks,
             "blocked_queries": self.blocked_queries,
+            "ad_blocked_queries": self.ad_blocked_queries,
             "blocked_ip_count": len(self._blocked_ips),
             "lan_client_count": len(self.lan_clients),
             "lan_clients": sorted(self.lan_clients),
@@ -351,6 +422,13 @@ class LocalDNSServer:
                 lambda: _DNSServerProtocol(self),
                 local_addr=(self.bind_ip, self.port),
             )
+            if sys.platform == "win32":
+                try:
+                    sock = transport.get_extra_info("socket")
+                    if sock is not None:
+                        sock.ioctl(0x9800000C, False)  # SIO_UDP_CONNRESET
+                except Exception:
+                    pass
             self._transport = transport  # type: ignore[assignment]
             self._running = True
             self._error = None
@@ -374,6 +452,7 @@ class LocalDNSServer:
         if self._transport is not None:
             self._transport.close()
             self._transport = None
+            await asyncio.sleep(0.05)
         if self._tcp_server is not None:
             self._tcp_server.close()
             try:
@@ -383,6 +462,35 @@ class LocalDNSServer:
             self._tcp_server = None
         self._running = False
         self._tcp_running = False
+
+    async def restart(self, new_bind_ip: str | None = None) -> None:
+        """Stop and rebind the UDP+TCP DNS listeners (recovers from Windows sleep/Wi-Fi bounce)."""
+        await self.stop()
+        if new_bind_ip and new_bind_ip.strip() and new_bind_ip.strip() != "127.0.0.1":
+            self.bind_ip = new_bind_ip.strip()
+        await self.start()
+
+    async def probe_self(self, timeout: float = 1.2) -> bool:
+        """Send a lightweight UDP DNS query to ourselves to detect zombie sockets."""
+        if not self._running or self._transport is None:
+            return False
+
+        # Transaction ID 0x1337, standard query, 1 question: wifipulse-healthcheck.local (A, IN)
+        qname_wire = b"\x15wifipulse-healthcheck\x05local\x00"
+        pkt = b"\x13\x37\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + qname_wire + b"\x00\x01\x00\x01"
+        target = (self.bind_ip, self.port)
+
+        def _send_and_wait() -> bool:
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    s.settimeout(timeout)
+                    s.sendto(pkt, target)
+                    resp, _ = s.recvfrom(512)
+                    return len(resp) >= 12 and resp[:2] == b"\x13\x37"
+            except OSError:
+                return False
+
+        return await asyncio.to_thread(_send_and_wait)
 
     async def _forward_udp(self, packet: bytes, upstream: str) -> bytes | None:
         loop = asyncio.get_running_loop()
@@ -426,16 +534,42 @@ class LocalDNSServer:
     async def _resolve_packet(self, data: bytes, client_ip: str, via_tcp: bool = False) -> bytes | None:
         qname, qtype = parse_dns_query(data)
 
+        if qname == "wifipulse-healthcheck.local":
+            return _build_a_reply(data, "127.0.0.1", qtype, ttl=5) or None
+
         # Opt out of RFC 9462 DDR, Firefox DoH canary, and Apple iCloud Private Relay
         if qname in _OPT_OUT_CANARIES or (qname and qname.endswith("._dns.resolver.arpa")):
             self.canary_blocks += 1
             self.lan_clients.add(client_ip)
             return _build_nxdomain_reply(data) or None
 
-        # Per-device DNS Block (Null-IP sinkhole so clients do not fail over to secondary DNS)
-        if client_ip in self._blocked_ips:
-            self.blocked_queries += 1
+        # Custom .home / .lan local domain records
+        if qname and qname in self._local_records:
+            self.total_queries += 1
             self.lan_clients.add(client_ip)
+            return _build_a_reply(data, self._local_records[qname], qtype, ttl=60) or None
+
+        # Per-device full DNS Block or DNS Shield (Ad / App / Custom) rule
+        blocked_reason: str | None = None
+        if client_ip in self._blocked_ips:
+            blocked_reason = "DNS Blocked"
+        elif self.filter_check is not None and qname:
+            try:
+                blocked_reason = self.filter_check(client_ip, qname)
+            except Exception:
+                blocked_reason = None
+
+        if blocked_reason:
+            now = time.time()
+            self.blocked_queries += 1
+            if blocked_reason == "Blocked (Ad)":
+                self.ad_blocked_queries += 1
+            self.lan_clients.add(client_ip)
+            if self.on_query is not None and qname and not qname.endswith((".in-addr.arpa", ".ip6.arpa", ".local")):
+                try:
+                    self.on_query(now, client_ip, qname, qtype, classify_domain(qname), blocked_reason)
+                except Exception:
+                    pass
             return _build_sinkhole_reply(data, qtype) or None
 
         reply: bytes | None = None
@@ -463,7 +597,7 @@ class LocalDNSServer:
 
             if self.on_query is not None:
                 try:
-                    self.on_query(now, client_ip, qname, qtype, classify_domain(qname))
+                    self.on_query(now, client_ip, qname, qtype, classify_domain(qname), "")
                 except Exception:
                     pass
 

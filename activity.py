@@ -5,6 +5,8 @@ from __future__ import annotations
 import ipaddress
 from typing import Any
 
+from dns_filter import is_builtin_ad_domain
+
 _SERVICE_CANONICAL_SITE: dict[str, str] = {
     "YouTube": "youtube.com",
     "Netflix": "netflix.com",
@@ -53,7 +55,38 @@ _SERVICE_CANONICAL_SITE: dict[str, str] = {
     "X / Twitter": "x.com",
     "Zoom": "zoom.us",
     "Slack": "slack.com",
+    "Autodesk / Fusion 360": "autodesk.com",
+    "LinkedIn": "linkedin.com",
+    "imo": "imo.im",
+    "Smart TV (VIDAA)": "vidaahub.com",
+    "Yemeksepeti / Delivery Hero": "yemeksepeti.com",
+    "Trendyol": "trendyol.com",
+    "Getir": "getir.com",
+    "Migros": "migros.com.tr",
+    "Hepsiburada": "hepsiburada.com",
+    "Careem": "careem.com",
+    "İş Bankası": "isbank.com.tr",
+    "Ziraat Bankası": "ziraatbank.com.tr",
+    "Bumble": "bumble.com",
+    "Tinder": "tinder.com",
+    "Tailscale VPN": "tailscale.com",
+    "Proton": "proton.me",
+    "Jellyfin": "jellyfin.org",
+    "Duolingo": "duolingo.com",
+    "MangaDex": "mangadex.org",
+    "MANGA Plus": "mangaplus.shueisha.co.jp",
+    "FatSecret": "fatsecret.com",
+    "Uber": "uber.com",
+    "Fiverr": "fiverr.com",
+    "Shazam": "shazam.com",
+    "Fandom": "fandom.com",
+    "BitTorrent / P2P": "bittorrent",
 }
+
+
+def canonical_site_for_service(service: str) -> str:
+    """Return canonical root website for a friendly service label, or '' if unknown."""
+    return _SERVICE_CANONICAL_SITE.get(service or "", "")
 
 _STREAMING_SERVICES = frozenset({
     "YouTube",
@@ -64,6 +97,7 @@ _STREAMING_SERVICES = frozenset({
     "Twitch",
     "Spotify",
     "Smart TV (VIDAA)",
+    "Jellyfin",
 })
 _VIDEO_SERVICES = frozenset({"Netflix", "YouTube", "Prime Video", "Disney+ / Hulu", "Twitch", "TikTok"})
 _SOCIAL_CHAT_SERVICES = frozenset({
@@ -76,9 +110,12 @@ _SOCIAL_CHAT_SERVICES = frozenset({
     "Telegram",
     "Snapchat",
     "Pinterest",
+    "imo",
+    "Bumble",
+    "Tinder",
 })
 _SOCIAL_SCROLL_SERVICES = frozenset({"Instagram", "Reddit", "X / Twitter", "Meta / Facebook", "TikTok", "Pinterest"})
-_CHAT_SERVICES = frozenset({"WhatsApp", "Telegram", "Snapchat"})
+_CHAT_SERVICES = frozenset({"WhatsApp", "Telegram", "Snapchat", "imo"})
 _GAMING_SERVICES = frozenset({
     "Steam", "Riot Games", "Epic Games", "Xbox / Game Pass", "PlayStation", "Discord",
     "Valorant", "League of Legends", "Fortnite", "Rocket League", "Roblox", "Minecraft",
@@ -87,7 +124,7 @@ _GAMING_SERVICES = frozenset({
     "Supercell", "Dota 2", "CS2", "Deadlock", "Rockstar / GTA", "Ubisoft", "Chess",
 })
 _GAMING_STORE_SERVICES = frozenset({"Steam", "Xbox / Game Pass", "PlayStation", "Epic Games", "Riot Games", "EA", "Ubisoft"})
-_WORK_AI_SERVICES = frozenset({"GitHub", "AI / LLMs", "Zoom", "Slack"})
+_WORK_AI_SERVICES = frozenset({"GitHub", "AI / LLMs", "Zoom", "Slack", "Autodesk / Fusion 360", "LinkedIn", "Tailscale VPN", "Proton"})
 _SYSTEM_SERVICES = frozenset({"Cloudflare", "AWS", "CDN", "Google", "Microsoft", "Apple / iCloud", "Samsung"})
 
 _USER_FACING_SUBDOMAINS: dict[str, tuple[str, str]] = {
@@ -102,6 +139,7 @@ _USER_FACING_SUBDOMAINS: dict[str, tuple[str, str]] = {
     "music.youtube.com": ("YouTube Music", "Streaming"),
     "teams.microsoft.com": ("Microsoft Teams", "Work & AI"),
     "outlook.live.com": ("Outlook", "Work & AI"),
+    "outlook.office365.com": ("Outlook", "Work & AI"),
     "office.com": ("Microsoft 365", "Work & AI"),
     "music.apple.com": ("Apple Music", "Streaming"),
 }
@@ -130,6 +168,44 @@ _NOISE_EXACT = frozenset({
     "g.whatsapp.net",
     "api.x.com",
     "api.twitter.com",
+    "gateway.facebook.com",
+    "mqtt.c10r.facebook.com",
+    "star.c10r.facebook.com",
+    "z-m-gateway.facebook.com",
+    "edge-chat.facebook.com",
+    "chat-e2ee.facebook.com",
+    "rupload.facebook.com",
+    "config.edge.skype.com",
+    "c.bing.com",
+    "time.android.com",
+    "time.windows.com",
+    "time.cloudflare.com",
+    "csp.withgoogle.com",
+    "tunnel.googlezip.net",
+    "d.joinhoney.com",
+    "s.joinhoney.com",
+    "cdn.honey.io",
+    "easylist-downloads.adblockplus.org",
+    "mcp.netlify.com",
+    "catalog.gamepass.com",
+    "device.auth.xboxlive.com",
+    "title.mgt.xboxlive.com",
+    "xsts.auth.xboxlive.com",
+    "user.auth.xboxlive.com",
+    "steamconnecttest.com",
+    "graph-fallback.facebook.com",
+    "chat-e2ee-mini.facebook.com",
+    "crashlogs.whatsapp.net",
+    "ichnaea.netflix.com",
+    "customerevents.netflix.com",
+    "nrdp.nm.push.prod.netflix.com",
+    "api.weather.com",
+    "cc-api-data.adobe.io",
+    "asusactivateservice.azurewebsites.net",
+    "imodns.azurewebsites.net",
+    "conf.letsmessagenow.com",
+    "pubsub.pubnub.com",
+    "chat.stream-io-api.com",
 })
 
 _NOISE_SUBSTRINGS = (
@@ -153,9 +229,12 @@ _NOISE_SUBSTRINGS = (
     "netseer-ipaddr-assoc",
     "swypeconnect.com",
     "mqtt-mini.",
+    "mqtt.c10r.",
+    "star.c10r.",
     "edge-mqtt.",
     "dgw.c10r.",
     "star-mini.c10r.",
+    "gateway.facebook.com",
     "test-gateway.",
     "push-notifications.",
     "metrics.",
@@ -164,6 +243,52 @@ _NOISE_SUBSTRINGS = (
     "digicert.com",
     "lencr.org",
     "pki.goog",
+    "safebrowsing-chrome.",
+    "fastly-edge.com",
+    "dynatrace.com",
+    "launchdarkly.com",
+    "marketingcloudapis.com",
+    "incognia.com",
+    "glpals.com",
+    ".gx.nvidia.com",
+    ".gfe.nvidia.com",
+    "ota.nvidia.com",
+    "gfwsl.geforce.com",
+    "disquscdn.com",
+    "opentracker.io",
+    "pool.ntp.org",
+    "adblockplus.org",
+    "xboxservices.com",
+    "rog-live-service.asus.com",
+    "gaming-config.asus.com",
+    "api-prod.nvidia.com",
+    "apps.gxn.nvidia.com",
+    "ops-gx.nvidia.com",
+    "ngx.download.nvidia.com",
+    "login.nvidia.com",
+    "nvidiagrid.net",
+    "pndsn.com",
+    "pubnub.com",
+    "stream-io-api.com",
+    "letsmessagenow.com",
+    "mwmwebapis.com",
+    "revenuecat.com",
+    "perimeterx.net",
+    "privacy-mgmt.com",
+    "efilli.com",
+    "mlink.com.tr",
+    "sbixby.com",
+    "bixbyllm.com",
+    "hiyaapi.com",
+    "game-mode.net",
+    "footprintdns.com",
+    "microsoftaik.azure.net",
+    "exp-tas.com",
+    "msedge.net",
+    "awsglobalaccelerator.com",
+    "bunnyinfra.net",
+    "b-cdn.net",
+    "jsdelivr.net",
 )
 
 _SECOND_LEVEL_TLDS = frozenset({"co", "com", "org", "net", "gov", "edu", "ac"})
@@ -186,7 +311,9 @@ def _extract_root_domain(domain: str) -> str:
 def _is_noise_domain(d: str) -> bool:
     if not d or d in _NOISE_EXACT:
         return True
-    if d.endswith((".arpa", ".local")):
+    if d.endswith((".arpa", ".local", ".invalid", ".example", ".ntp.org", ".pool.ntp.org")):
+        return True
+    if is_builtin_ad_domain(d):
         return True
     if d.startswith(("stun.", "clients", "ocsp.", "crl.")) and (
         d.startswith("stun.") or ".stun." in d or d.startswith("ocsp.") or d.startswith("crl.")
@@ -265,6 +392,21 @@ def collapse_clean_visits(visits: list[dict[str, Any]], dedupe_window_sec: float
     for v in visits:
         orig_domain = v.get("domain", "")
         orig_service = v.get("service", "")
+        blocked_reason = str(v.get("blocked_reason") or "")
+        mac = v.get("mac", "")
+        ts = float(v.get("ts") or 0.0)
+
+        if blocked_reason:
+            key = (mac, f"{blocked_reason}:{orig_domain}")
+            prev_ts = last_seen_by_key.get(key)
+            if prev_ts is not None and abs(prev_ts - ts) <= 30.0:
+                continue
+            last_seen_by_key[key] = ts
+            item = dict(v)
+            item["raw_domain"] = orig_domain
+            out.append(item)
+            continue
+
         cleaned = clean_visited_site(orig_domain, orig_service)
         if cleaned is None:
             continue

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 import re
+import struct
 import threading
 import time
 from typing import Any
@@ -73,6 +75,23 @@ def _build_blacklist_entry_name(name: str, mac: str) -> str:
     return f"{clean}#{norm_mac.replace(':', '')}_bl"
 
 
+def _ip_to_signed32(ip: str) -> int:
+    """Convert dotted IPv4 string to TP-Link's signed 32-bit big-endian integer."""
+    addr = ipaddress.IPv4Address((ip or "").strip())
+    return struct.unpack("!i", addr.packed)[0]
+
+
+def _int_to_ip(raw: Any) -> str:
+    """Convert TP-Link signed/unsigned 32-bit integer string back to dotted IPv4."""
+    try:
+        val = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return ""
+    if val == 0:
+        return ""
+    return str(ipaddress.IPv4Address(val & 0xFFFFFFFF))
+
+
 class ArcherVR300Client(RouterAdapter):
     """Thread-safe client for TP-Link Archer VR300 (RSA + CGI/TR-069 API)."""
 
@@ -85,6 +104,8 @@ class ArcherVR300Client(RouterAdapter):
         dhcp_dns_control=True,
         radio_details=True,
         access_control=True,
+        bandwidth_control=True,
+        guest_wifi=True,
     )
 
     def __init__(self, host: str, username: str, password: str, timeout: float = 5.0) -> None:
@@ -227,25 +248,32 @@ class ArcherVR300Client(RouterAdapter):
                     continue
         return False, actual, last_err
 
+    def _ensure_dhcp_reservation_unlocked(self, mac: str, ip: str) -> bool:
+        """Ensure a static DHCP IP reservation exists (caller must hold self._lock)."""
+        clean_mac = mac.replace("-", ":").upper().strip()
+        if not clean_mac or not ip:
+            return False
+        s, err = self._cgi_post_unlocked("5", "[LAN_DHCP_STATIC_ADDR#0,0,0,0,0,0#0,0,0,0,0,0]0,0\r\n")
+        if err == 0:
+            for row in s.get(0, []):
+                if (row.get("chaddr") or "").upper() == clean_mac and row.get("yiaddr") == ip:
+                    return True
+        add_payload = (
+            "[LAN_DHCP_STATIC_ADDR#0,0,0,0,0,0#1,0,0,0,0,0]0,3\r\n"
+            "enable=1\r\n"
+            f"chaddr={clean_mac}\r\n"
+            f"yiaddr={ip}\r\n"
+        )
+        _, add_err = self._cgi_post_unlocked("3", add_payload)
+        return add_err == 0
+
     def ensure_dhcp_reservation(self, mac: str, ip: str) -> bool:
         """Ensure a static DHCP IP reservation exists for (mac, ip) on the Archer VR300."""
         clean_mac = mac.replace("-", ":").upper().strip()
         if not clean_mac or not ip:
             return False
         with self._lock:
-            s, err = self._cgi_post_unlocked("5", "[LAN_DHCP_STATIC_ADDR#0,0,0,0,0,0#0,0,0,0,0,0]0,0\r\n")
-            if err == 0:
-                for row in s.get(0, []):
-                    if (row.get("chaddr") or "").upper() == clean_mac and row.get("yiaddr") == ip:
-                        return True
-            add_payload = (
-                "[LAN_DHCP_STATIC_ADDR#0,0,0,0,0,0#1,0,0,0,0,0]0,3\r\n"
-                "enable=1\r\n"
-                f"chaddr={clean_mac}\r\n"
-                f"yiaddr={ip}\r\n"
-            )
-            _, add_err = self._cgi_post_unlocked("3", add_payload)
-            return add_err == 0
+            return self._ensure_dhcp_reservation_unlocked(clean_mac, ip)
 
     def poll(self) -> dict[str, Any]:
         """Refresh wireless counters and fetch all host, radio, DSL, and traffic stats."""
@@ -546,3 +574,439 @@ class ArcherVR300Client(RouterAdapter):
                         "[FIREWALL#0,0,0,0,0,0#0,0,0,0,0,0]0,1\r\nenable=0\r\n",
                     )
         return {"ok": len(errors) == 0, "unbanned": unbanned, "errors": errors}
+
+    def bounce_wifi_radios(self) -> dict[str, Any]:
+        """Restart udhcpd (1h lease) and reload active WLAN radios (never disables enable=1)."""
+        with self._lock:
+            if not self._authenticated:
+                self._login_unlocked()
+            try:
+                self._cgi_post_unlocked(
+                    "2",
+                    "[LAN_HOST_CFG#1,0,0,0,0,0#0,0,0,0,0,0]0,1\r\nDHCPServerEnable=0\r\n",
+                )
+                time.sleep(1.0)
+            except Exception:
+                pass
+            finally:
+                try:
+                    self._cgi_post_unlocked(
+                        "2",
+                        "[LAN_HOST_CFG#1,0,0,0,0,0#0,0,0,0,0,0]0,2\r\n"
+                        "DHCPServerEnable=1\r\n"
+                        "DHCPLeaseTime=3600\r\n",
+                    )
+                except Exception:
+                    pass
+
+            s, err = self._cgi_post_unlocked("5", "[LAN_WLAN#0,0,0,0,0,0#0,0,0,0,0,0]0,0\r\n")
+            if err != 0:
+                return {"ok": False, "error": f"Failed to read WLAN radios (err {err})"}
+
+            enabled = [w for w in s.get(0, []) if w.get("enable") == "1" and w.get("_stack")]
+            if not enabled:
+                return {"ok": False, "error": "No enabled WLAN radios found"}
+
+            op = "&".join(["2"] * len(enabled))
+            blocks: list[str] = []
+            for idx, w in enumerate(enabled):
+                stk = w["_stack"]
+                cur_bi = str(w.get("X_TP_BeaconInterval") or "100").strip()
+                next_bi = "101" if cur_bi == "100" else "100"
+                blocks.append(
+                    f"[LAN_WLAN#{stk}#0,0,0,0,0,0]{idx},2\r\n"
+                    "enable=1\r\n"
+                    f"X_TP_BeaconInterval={next_bi}\r\n"
+                )
+            payload = "".join(blocks)
+            try:
+                _, set_err = self._cgi_post_unlocked(op, payload)
+                if set_err != 0:
+                    return {"ok": False, "error": f"WLAN radio reload failed (err {set_err})"}
+            except requests.RequestException:
+                return {"ok": True, "reloading": True, "radios": len(enabled), "lease_sec": 3600}
+            return {"ok": True, "radios": len(enabled), "lease_sec": 3600}
+
+    def _get_bandwidth_control_unlocked(self) -> dict[str, Any]:
+        if not self._authenticated:
+            self._login_unlocked()
+        payload = (
+            "[TC#0,0,0,0,0,0#0,0,0,0,0,0]0,0\r\n"
+            "[TC_RULE#0,0,0,0,0,0#0,0,0,0,0,0]1,0\r\n"
+            "[WAN_DSL_INTF_CFG#0,0,0,0,0,0#0,0,0,0,0,0]2,0\r\n"
+        )
+        sections, err = self._cgi_post_unlocked("1&5&5", payload)
+        if err != 0:
+            return {
+                "supported": True,
+                "enabled": False,
+                "enable_mask": 0,
+                "up_total_kbps": 0,
+                "down_total_kbps": 0,
+                "link_type": 1,
+                "dsl_up": False,
+                "dsl_up_kbps": 0,
+                "dsl_down_kbps": 0,
+                "rules": [],
+                "error": f"Router TC read returned CGI error {err}",
+            }
+        tc = (sections.get(0) or [{}])[0]
+        try:
+            enable_mask = int(tc.get("enable") or 0)
+        except ValueError:
+            enable_mask = 0
+        try:
+            up_total = int(tc.get("upTotalBW") or 0)
+        except ValueError:
+            up_total = 0
+        try:
+            down_total = int(tc.get("downTotalBW") or 0)
+        except ValueError:
+            down_total = 0
+        try:
+            link_type = int(tc.get("linkType") or 1)
+        except ValueError:
+            link_type = 1
+
+        dsl_up_row = next((d for d in sections.get(2, []) if d.get("status") == "Up"), {})
+        dsl_up = bool(dsl_up_row)
+        try:
+            dsl_up_kbps = int(dsl_up_row.get("upstreamCurrRate") or 0)
+        except ValueError:
+            dsl_up_kbps = 0
+        try:
+            dsl_down_kbps = int(dsl_up_row.get("downstreamCurrRate") or 0)
+        except ValueError:
+            dsl_down_kbps = 0
+
+        rules: list[dict[str, Any]] = []
+        for r in sections.get(1, []):
+            if str(r.get("ruleType") or "0") != "0":
+                continue
+            rules.append({
+                "stack": r.get("_stack", ""),
+                "start_ip": _int_to_ip(r.get("startIP")),
+                "end_ip": _int_to_ip(r.get("endIP")),
+                "precedence": int(r.get("precedence") or 5),
+                "up_min_kbps": int(r.get("upMinBW") or 0),
+                "up_max_kbps": int(r.get("upMaxBW") or 0),
+                "down_min_kbps": int(r.get("downMinBW") or 0),
+                "down_max_kbps": int(r.get("downMaxBW") or 0),
+                "enable": str(r.get("enable") or "0") == "1",
+            })
+        return {
+            "supported": True,
+            "enabled": enable_mask != 0,
+            "enable_mask": enable_mask,
+            "up_total_kbps": up_total,
+            "down_total_kbps": down_total,
+            "link_type": link_type,
+            "dsl_up": dsl_up,
+            "dsl_up_kbps": dsl_up_kbps,
+            "dsl_down_kbps": dsl_down_kbps,
+            "rules": rules,
+        }
+
+    def get_bandwidth_control(self) -> dict[str, Any]:
+        with self._lock:
+            try:
+                return self._get_bandwidth_control_unlocked()
+            except Exception as exc:
+                return {"supported": True, "enabled": False, "up_total_kbps": 0, "down_total_kbps": 0, "rules": [], "error": str(exc)}
+
+    def set_device_bandwidth_cap(
+        self,
+        ip: str,
+        down_max_kbps: int,
+        up_max_kbps: int,
+        *,
+        mac: str = "",
+        precedence: int = 5,
+    ) -> dict[str, Any]:
+        clean_ip = (ip or "").strip()
+        try:
+            ip_num = _ip_to_signed32(clean_ip)
+        except ValueError:
+            return {"ok": False, "error": f"Invalid device IPv4 address: {ip}"}
+
+        prec = max(1, min(8, int(precedence)))
+        with self._lock:
+            if not self._authenticated:
+                self._login_unlocked()
+            if mac:
+                try:
+                    self._ensure_dhcp_reservation_unlocked(mac, clean_ip)
+                except Exception:
+                    pass
+
+            cur = self._get_bandwidth_control_unlocked()
+            if cur.get("error"):
+                return {"ok": False, "error": cur["error"]}
+
+            up_total = int(cur.get("up_total_kbps") or 0) or (int(cur.get("dsl_up_kbps") or 0) or 15000)
+            down_total = int(cur.get("down_total_kbps") or 0) or (int(cur.get("dsl_down_kbps") or 0) or 72000)
+            if cur.get("dsl_up"):
+                if int(cur.get("dsl_up_kbps") or 0) > 0:
+                    up_total = min(up_total, int(cur["dsl_up_kbps"]))
+                if int(cur.get("dsl_down_kbps") or 0) > 0:
+                    down_total = min(down_total, int(cur["dsl_down_kbps"]))
+            up_total = max(128, up_total)
+            down_total = max(256, down_total)
+
+            down_cap = down_total if int(down_max_kbps) <= 0 else max(128, min(int(down_max_kbps), down_total))
+            up_cap = up_total if int(up_max_kbps) <= 0 else max(64, min(int(up_max_kbps), up_total))
+            down_min = max(1, min(128, down_cap))
+            up_min = max(1, min(64, up_cap))
+            link_type = 1 if cur.get("dsl_up") else int(cur.get("link_type") or 1)
+
+            if (
+                int(cur.get("enable_mask") or 0) != 3
+                or int(cur.get("up_total_kbps") or 0) != up_total
+                or int(cur.get("down_total_kbps") or 0) != down_total
+            ):
+                tc_payload = (
+                    "[TC#0,0,0,0,0,0#0,0,0,0,0,0]0,4\r\n"
+                    "enable=3\r\n"
+                    f"linkType={link_type}\r\n"
+                    f"upTotalBW={up_total}\r\n"
+                    f"downTotalBW={down_total}\r\n"
+                )
+                _, tc_err = self._cgi_post_unlocked("2", tc_payload)
+                if tc_err != 0:
+                    return {"ok": False, "error": f"Router TC enable failed (CGI err {tc_err})"}
+
+            existing_rule = next(
+                (r for r in cur.get("rules", []) if r.get("start_ip") == clean_ip and r.get("end_ip") == clean_ip and r.get("stack")),
+                None,
+            )
+            rule_fields = (
+                f"startIP={ip_num}\r\n"
+                f"endIP={ip_num}\r\n"
+                "startPort=0\r\n"
+                "endPort=0\r\n"
+                "protocol=0\r\n"
+                f"precedence={prec}\r\n"
+                f"upMinBW={up_min}\r\n"
+                f"upMaxBW={up_cap}\r\n"
+                f"downMinBW={down_min}\r\n"
+                f"downMaxBW={down_cap}\r\n"
+                "enable=1\r\n"
+                "flag=1\r\n"
+            )
+            if existing_rule:
+                stk = existing_rule["stack"]
+                rule_payload = f"[TC_RULE#{stk}#0,0,0,0,0,0]0,12\r\n{rule_fields}"
+                _, r_err = self._cgi_post_unlocked("2", rule_payload)
+            else:
+                rule_payload = f"[TC_RULE#0,0,0,0,0,0#0,0,0,0,0,0]0,12\r\n{rule_fields}"
+                _, r_err = self._cgi_post_unlocked("3", rule_payload)
+
+            if r_err != 0:
+                return {"ok": False, "error": f"Router TC_RULE save failed (CGI err {r_err})"}
+
+            return {
+                "ok": True,
+                "ip": clean_ip,
+                "down_kbps": down_cap,
+                "up_kbps": up_cap,
+                "precedence": prec,
+                "down_total_kbps": down_total,
+                "up_total_kbps": up_total,
+            }
+
+    def remove_device_bandwidth_cap(self, ip: str) -> dict[str, Any]:
+        clean_ip = (ip or "").strip()
+        with self._lock:
+            if not self._authenticated:
+                self._login_unlocked()
+            cur = self._get_bandwidth_control_unlocked()
+            if cur.get("error"):
+                return {"ok": False, "error": cur["error"]}
+            rules = cur.get("rules", [])
+            matches = [r for r in rules if r.get("start_ip") == clean_ip and r.get("end_ip") == clean_ip and r.get("stack")]
+            removed = 0
+            for r in matches:
+                stk = r["stack"]
+                _, derr = self._cgi_post_unlocked("4", f"[TC_RULE#{stk}#0,0,0,0,0,0]0,0\r\n")
+                if derr == 0:
+                    removed += 1
+            remaining = [r for r in rules if not (r.get("start_ip") == clean_ip and r.get("end_ip") == clean_ip)]
+            if not remaining and int(cur.get("enable_mask") or 0) != 0:
+                self._cgi_post_unlocked("2", "[TC#0,0,0,0,0,0#0,0,0,0,0,0]0,1\r\nenable=0\r\n")
+            return {"ok": True, "ip": clean_ip, "removed": removed}
+
+    def _get_guest_wifi_unlocked(self) -> dict[str, Any]:
+        if not self._authenticated:
+            self._login_unlocked()
+        payload = (
+            "[LAN_WLAN#0,0,0,0,0,0#0,0,0,0,0,0]0,0\r\n"
+            "[LAN_WLAN_GUESTNET#0,0,0,0,0,0#0,0,0,0,0,0]1,0\r\n"
+            "[LAN_WLAN_MSSIDENTRY#0,0,0,0,0,0#0,0,0,0,0,0]2,0\r\n"
+        )
+        sections, err = self._cgi_post_unlocked("5&5&5", payload)
+        if err != 0:
+            return {"supported": True, "enabled": False, "error": f"Router Guest Wi-Fi read returned CGI error {err}"}
+
+        wlans = sections.get(0, [])
+        guests = sections.get(1, [])
+        vaps = sections.get(2, [])
+
+        band_by_prefix: dict[str, str] = {}
+        for w in wlans:
+            stk = str(w.get("_stack") or "")
+            parts = stk.split(",")
+            if len(parts) >= 2:
+                band_by_prefix[f"{parts[0]},{parts[1]}"] = str(w.get("X_TP_Band") or "")
+
+        vaps_by_name = {str(v.get("name") or ""): v for v in vaps if v.get("name")}
+        bands: list[dict[str, Any]] = []
+        for g in guests:
+            g_name = str(g.get("name") or "")
+            g_stk = str(g.get("_stack") or "")
+            parts = g_stk.split(",")
+            band_label = band_by_prefix.get(f"{parts[0]},{parts[1]}" if len(parts) >= 2 else "", "")
+            vap = vaps_by_name.get(g_name, {})
+            if not g_stk or not vap.get("_stack"):
+                continue
+            bands.append({
+                "band": band_label or ("5GHz" if "6" in g_name else "2.4GHz"),
+                "name": g_name,
+                "guest_stack": g_stk,
+                "vap_stack": str(vap.get("_stack") or ""),
+                "guest_enable": str(g.get("enable") or "0") == "1",
+                "vap_enable": str(vap.get("enable") or "0") == "1",
+                "ssid": str(vap.get("SSID") or ""),
+                "beacon_type": str(vap.get("beaconType") or "Basic"),
+                "isolate_clients": str(vap.get("isolateClients") or "0") == "1",
+                "allow_lan": str(g.get("LANAccessEnable") or "0") == "1",
+                "tc_enable": str(g.get("TCEnable") or "0") == "1",
+                "down_kbps": int(g.get("TCMaxDownBW") or 0),
+                "up_kbps": int(g.get("TCMaxUpBW") or 0),
+            })
+
+        bands.sort(key=lambda b: 0 if "2.4" in b["band"] else 1)
+        primary = bands[0] if bands else {}
+        sec = bands[1] if len(bands) > 1 else {}
+        enabled = any(b["guest_enable"] and b["vap_enable"] for b in bands)
+        return {
+            "supported": True,
+            "enabled": enabled,
+            "ssid": primary.get("ssid", "TP-Link_Guest"),
+            "ssid_5g": sec.get("ssid", ""),
+            "has_password": primary.get("beacon_type", "Basic") != "Basic",
+            "isolate_clients": primary.get("isolate_clients", True),
+            "allow_lan": primary.get("allow_lan", False),
+            "tc_enabled": primary.get("tc_enable", False),
+            "down_kbps": primary.get("down_kbps", 0),
+            "up_kbps": primary.get("up_kbps", 0),
+            "bands": bands,
+        }
+
+    def get_guest_wifi(self) -> dict[str, Any]:
+        with self._lock:
+            try:
+                return self._get_guest_wifi_unlocked()
+            except Exception as exc:
+                return {"supported": True, "enabled": False, "error": str(exc)}
+
+    def set_guest_wifi(
+        self,
+        *,
+        enabled: bool,
+        ssid: str = "",
+        password: str = "",
+        down_kbps: int = 0,
+        up_kbps: int = 0,
+        isolate_clients: bool = True,
+        allow_lan: bool = False,
+    ) -> dict[str, Any]:
+        clean_ssid = (ssid or "").strip()
+        clean_pw = password or ""
+        if enabled:
+            if clean_ssid and len(clean_ssid) > 32:
+                return {"ok": False, "error": "Guest SSID must be 32 characters or fewer"}
+            if clean_pw and (len(clean_pw) < 8 or len(clean_pw) > 63):
+                return {"ok": False, "error": "Guest Wi-Fi password must be 8–63 characters (or leave blank for open Wi-Fi)"}
+
+        with self._lock:
+            if not self._authenticated:
+                self._login_unlocked()
+            cur = self._get_guest_wifi_unlocked()
+            if cur.get("error"):
+                return {"ok": False, "error": cur["error"]}
+            bands = cur.get("bands") or []
+            if not bands:
+                return {"ok": False, "error": "No Guest Wi-Fi radio interfaces found on router"}
+
+            if not enabled:
+                for b in bands:
+                    p = (
+                        f"[LAN_WLAN_MSSIDENTRY#{b['vap_stack']}#0,0,0,0,0,0]0,1\r\nenable=0\r\n"
+                        f"[LAN_WLAN_GUESTNET#{b['guest_stack']}#0,0,0,0,0,0]1,1\r\nenable=0\r\n"
+                    )
+                    _, err = self._cgi_post_unlocked("2&2", p)
+                    if err != 0:
+                        return {"ok": False, "error": f"Failed to disable Guest Wi-Fi (CGI err {err})"}
+                return {"ok": True, "guest_wifi": self._get_guest_wifi_unlocked()}
+
+            base_ssid = clean_ssid or cur.get("ssid") or "TP-Link_Guest"
+            iso_val = "1" if isolate_clients else "0"
+            lan_val = "1" if allow_lan else "0"
+            d_cap = max(0, int(down_kbps))
+            u_cap = max(0, int(up_kbps))
+            tc_on = "1" if (d_cap > 0 or u_cap > 0) else "0"
+            eff_d = d_cap if d_cap > 0 else 200
+            eff_u = u_cap if u_cap > 0 else 200
+            eff_d_min = max(1, min(128, eff_d))
+            eff_u_min = max(1, min(64, eff_u))
+
+            for idx, b in enumerate(bands):
+                band_ssid = base_ssid if idx == 0 else (f"{base_ssid[:29]}_5G" if not base_ssid.endswith("_5G") else base_ssid)
+                if clean_pw:
+                    vap_lines = [
+                        "enable=1",
+                        f"SSID={band_ssid}",
+                        "SSIDAdvertisementEnable=1",
+                        f"isolateClients={iso_val}",
+                        "beaconType=11i",
+                        "IEEE11iAuthenticationMode=PSKAuthentication",
+                        "IEEE11iEncryptionModes=AESEncryption",
+                        f"PreSharedKey={clean_pw}",
+                    ]
+                else:
+                    vap_lines = [
+                        "enable=1",
+                        f"SSID={band_ssid}",
+                        "SSIDAdvertisementEnable=1",
+                        f"isolateClients={iso_val}",
+                        "beaconType=Basic",
+                        "basicEncryptionModes=None",
+                        "basicAuthenticationMode=None",
+                    ]
+                guest_lines = [
+                    "enable=1",
+                    f"LANAccessEnable={lan_val}",
+                    "USBAccessEnable=0",
+                    f"TCEnable={tc_on}",
+                ]
+                if tc_on == "1":
+                    guest_lines.extend([
+                        f"TCMinDownBW={eff_d_min}",
+                        f"TCMaxDownBW={eff_d}",
+                        f"TCMinUpBW={eff_u_min}",
+                        f"TCMaxUpBW={eff_u}",
+                    ])
+
+                payload = (
+                    f"[LAN_WLAN_MSSIDENTRY#{b['vap_stack']}#0,0,0,0,0,0]0,{len(vap_lines)}\r\n"
+                    + "\r\n".join(vap_lines)
+                    + "\r\n"
+                    f"[LAN_WLAN_GUESTNET#{b['guest_stack']}#0,0,0,0,0,0]1,{len(guest_lines)}\r\n"
+                    + "\r\n".join(guest_lines)
+                    + "\r\n"
+                )
+                _, err = self._cgi_post_unlocked("2&2", payload)
+                if err != 0:
+                    return {"ok": False, "error": f"Failed to save Guest Wi-Fi on {b['band']} (CGI err {err})"}
+
+            return {"ok": True, "guest_wifi": self._get_guest_wifi_unlocked()}

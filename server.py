@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
+import hmac
 import sys
+import time
 import webbrowser
 from contextlib import asynccontextmanager
 from typing import Any, Callable
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -101,6 +104,59 @@ async def no_cache_static_middleware(request: Request, call_next):
     return response
 
 
+_PIN_COOKIE_NAME = "wifipulse_pin_session"
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    h = (host or "").strip().lower()
+    return h in ("127.0.0.1", "::1", "localhost", "testclient")
+
+
+def _sign_lan_cookie() -> str:
+    secret = monitor.get_lan_session_secret().encode("utf-8")
+    exp = str(int(time.time()) + 7 * 86400)
+    sig = hmac.new(secret, exp.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{exp}.{sig}"
+
+
+def _verify_lan_cookie(token: str | None) -> bool:
+    if not token or "." not in token:
+        return False
+    exp_s, sig = token.split(".", 1)
+    try:
+        if int(exp_s) < int(time.time()):
+            return False
+    except ValueError:
+        return False
+    secret = monitor.get_lan_session_secret().encode("utf-8")
+    expected = hmac.new(secret, exp_s.encode("ascii"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, expected)
+
+
+@app.middleware("http")
+async def lan_access_middleware(request: Request, call_next):
+    client_host = request.client.host if request.client else "127.0.0.1"
+    if _is_loopback_host(client_host):
+        return await call_next(request)
+
+    cfg = monitor.get_lan_access_config()
+    if not cfg.get("enabled"):
+        return JSONResponse({"detail": "LAN Phone Access is disabled in WiFi Pulse."}, status_code=403)
+
+    path = request.url.path
+    if (
+        path == "/"
+        or path.startswith("/static/")
+        or path in ("/api/lan-auth/status", "/api/lan-auth/login", "/api/lan-auth/logout")
+    ):
+        return await call_next(request)
+
+    if _verify_lan_cookie(request.cookies.get(_PIN_COOKIE_NAME)):
+        return await call_next(request)
+
+    return JSONResponse({"detail": "PIN authentication required"}, status_code=401)
+
+
 class NicknameBody(BaseModel):
     nickname: str = ""
 
@@ -112,6 +168,10 @@ class ToggleBody(BaseModel):
 class LanDnsBody(BaseModel):
     mode: str | None = None
     enabled: bool | None = None
+
+
+class FixDnsBody(BaseModel):
+    refresh_devices: bool = False
 
 
 class RouterSetupBody(BaseModel):
@@ -127,6 +187,54 @@ class DnsBlockBody(BaseModel):
 
 class KickBody(BaseModel):
     duration_sec: int = 15
+
+
+class AdblockToggleBody(BaseModel):
+    enabled: bool = True
+
+
+class CustomDnsRuleBody(BaseModel):
+    scope: str = "global"
+    domain: str
+    action: str = "block"
+
+
+class DeviceFilterRulesBody(BaseModel):
+    blocked_apps: list[str] | None = None
+    adblock_bypass: bool | None = None
+    block_trackers: bool | None = None
+
+
+class BandwidthCapBody(BaseModel):
+    down_kbps: int = 5000
+    up_kbps: int = 1000
+    precedence: int = 5
+
+
+class LanPinBody(BaseModel):
+    pin: str = ""
+
+
+class LanAccessBody(BaseModel):
+    enabled: bool = False
+    pin: str | None = None
+
+
+class GuestWifiBody(BaseModel):
+    enabled: bool = True
+    ssid: str = ""
+    password: str = ""
+    down_kbps: int = 0
+    up_kbps: int = 0
+    isolate_clients: bool = True
+    allow_lan: bool = False
+    duration_min: int = 0
+
+
+class LocalDomainBody(BaseModel):
+    hostname: str
+    ip: str = ""
+    label: str = ""
 
 
 _router_window_opener: Callable[[str], bool] | None = None
@@ -186,8 +294,9 @@ async def get_visits(
     q: str = "",
     hide_noise: int = 0,
     clean_sites: int = 0,
+    blocked_only: int = 0,
 ) -> dict[str, Any]:
-    clamped_min = max(1, min(minutes, 1440))
+    clamped_min = 0 if minutes <= 0 else max(1, min(minutes, 525600))
     clamped_lim = max(1, min(limit, 500))
     return await asyncio.to_thread(
         monitor.get_device_visits,
@@ -197,6 +306,7 @@ async def get_visits(
         q,
         bool(hide_noise),
         bool(clean_sites),
+        bool(blocked_only),
     )
 
 
@@ -269,7 +379,7 @@ async def get_demo_visits(
     hide_noise: int = 0,
     clean_sites: int = 0,
 ) -> dict[str, Any]:
-    clamped_min = max(1, min(minutes, 1440))
+    clamped_min = 0 if minutes <= 0 else max(1, min(minutes, 525600))
     clamped_lim = max(1, min(limit, 500))
     return demo_preview.get_device_visits(mac or None, clamped_min, clamped_lim, q, bool(hide_noise), bool(clean_sites))
 
@@ -406,6 +516,27 @@ async def post_device_unban(mac: str) -> dict[str, Any]:
     return await asyncio.to_thread(monitor.unban_device, mac)
 
 
+@app.post("/api/devices/{mac}/bandwidth-cap")
+async def post_device_bandwidth_cap(mac: str, body: BandwidthCapBody) -> dict[str, Any]:
+    return await asyncio.to_thread(
+        monitor.set_bandwidth_cap,
+        mac,
+        body.down_kbps,
+        body.up_kbps,
+        body.precedence,
+    )
+
+
+@app.delete("/api/devices/{mac}/bandwidth-cap")
+async def delete_device_bandwidth_cap(mac: str) -> dict[str, Any]:
+    return await asyncio.to_thread(monitor.remove_bandwidth_cap, mac)
+
+
+@app.get("/api/storage/stats")
+async def get_storage_stats() -> dict[str, Any]:
+    return await asyncio.to_thread(monitor.get_storage_stats)
+
+
 @app.post("/api/demo/devices/{mac}/dns-block")
 async def post_demo_device_dns_block(mac: str, body: DnsBlockBody) -> dict[str, Any]:
     return demo_preview.set_dns_block(mac, body.blocked)
@@ -431,12 +562,193 @@ async def post_demo_device_unban(mac: str) -> dict[str, Any]:
     return demo_preview.unban_device(mac)
 
 
+@app.post("/api/demo/devices/{mac}/bandwidth-cap")
+async def post_demo_device_bandwidth_cap(mac: str, body: BandwidthCapBody) -> dict[str, Any]:
+    return demo_preview.set_bandwidth_cap(mac, body.down_kbps, body.up_kbps, body.precedence)
+
+
+@app.delete("/api/demo/devices/{mac}/bandwidth-cap")
+async def delete_demo_device_bandwidth_cap(mac: str) -> dict[str, Any]:
+    return demo_preview.remove_bandwidth_cap(mac)
+
+
+@app.get("/api/demo/storage/stats")
+async def get_demo_storage_stats() -> dict[str, Any]:
+    return demo_preview.get_storage_stats()
+
+
+@app.get("/api/dns-shield")
+async def get_dns_shield() -> dict[str, Any]:
+    return await asyncio.to_thread(monitor.get_dns_shield_state)
+
+
+@app.post("/api/dns-shield/adblock")
+async def post_dns_shield_adblock(body: AdblockToggleBody) -> dict[str, Any]:
+    return await asyncio.to_thread(monitor.set_adblock_enabled, body.enabled)
+
+
+@app.post("/api/dns-shield/update-list")
+async def post_dns_shield_update_list() -> dict[str, Any]:
+    return await asyncio.to_thread(monitor.update_adblock_list)
+
+
+@app.post("/api/dns-shield/rules")
+async def post_dns_shield_rule(body: CustomDnsRuleBody) -> dict[str, Any]:
+    return await asyncio.to_thread(monitor.add_custom_dns_rule, body.scope, body.domain, body.action)
+
+
+@app.delete("/api/dns-shield/rules")
+async def delete_dns_shield_rule(body: CustomDnsRuleBody) -> dict[str, Any]:
+    return await asyncio.to_thread(monitor.remove_custom_dns_rule, body.scope, body.domain, body.action)
+
+
+@app.post("/api/devices/{mac}/filter-rules")
+async def post_device_filter_rules(mac: str, body: DeviceFilterRulesBody) -> dict[str, Any]:
+    return await asyncio.to_thread(
+        monitor.set_device_filter_rules,
+        mac,
+        body.blocked_apps,
+        body.adblock_bypass,
+        body.block_trackers,
+    )
+
+
+@app.get("/api/demo/dns-shield")
+async def get_demo_dns_shield() -> dict[str, Any]:
+    return demo_preview.get_dns_shield_state()
+
+
+@app.post("/api/demo/dns-shield/adblock")
+async def post_demo_dns_shield_adblock(body: AdblockToggleBody) -> dict[str, Any]:
+    return demo_preview.set_adblock_enabled(body.enabled)
+
+
+@app.post("/api/demo/dns-shield/update-list")
+async def post_demo_dns_shield_update_list() -> dict[str, Any]:
+    return demo_preview.update_adblock_list()
+
+
+@app.post("/api/demo/dns-shield/rules")
+async def post_demo_dns_shield_rule(body: CustomDnsRuleBody) -> dict[str, Any]:
+    return demo_preview.add_custom_dns_rule(body.scope, body.domain, body.action)
+
+
+@app.delete("/api/demo/dns-shield/rules")
+async def delete_demo_dns_shield_rule(body: CustomDnsRuleBody) -> dict[str, Any]:
+    return demo_preview.remove_custom_dns_rule(body.scope, body.domain, body.action)
+
+
+@app.post("/api/demo/devices/{mac}/filter-rules")
+async def post_demo_device_filter_rules(mac: str, body: DeviceFilterRulesBody) -> dict[str, Any]:
+    return demo_preview.set_device_filter_rules(
+        mac,
+        body.blocked_apps,
+        body.adblock_bypass,
+        body.block_trackers,
+    )
+
+
+@app.get("/api/privacy/spy-o-meter")
+async def get_privacy_spy_o_meter(hours: int = 24) -> dict[str, Any]:
+    clamped = 0 if hours == 0 else max(1, min(hours, 8760))
+    return await asyncio.to_thread(monitor.get_spy_o_meter, clamped)
+
+
+@app.post("/api/privacy/devices/{mac}/block-trackers")
+async def post_privacy_block_trackers(mac: str, body: ToggleBody) -> dict[str, Any]:
+    return await asyncio.to_thread(monitor.set_device_block_trackers, mac, body.enabled)
+
+
+@app.get("/api/demo/privacy/spy-o-meter")
+async def get_demo_privacy_spy_o_meter(hours: int = 24) -> dict[str, Any]:
+    clamped = 0 if hours == 0 else max(1, min(hours, 8760))
+    return demo_preview.get_spy_o_meter(clamped)
+
+
+@app.post("/api/demo/privacy/devices/{mac}/block-trackers")
+async def post_demo_privacy_block_trackers(mac: str, body: ToggleBody) -> dict[str, Any]:
+    return demo_preview.set_device_block_trackers(mac, body.enabled)
+
+
+@app.get("/api/dns-shield/blocked-ads")
+async def get_blocked_ads(
+    mac: str = "",
+    q: str = "",
+    limit: int = 100,
+    offset: int = 0,
+) -> dict[str, Any]:
+    return await asyncio.to_thread(
+        monitor.get_blocked_ads,
+        mac or None,
+        q,
+        max(1, min(limit, 500)),
+        max(0, offset),
+    )
+
+
+@app.get("/api/dns-shield/blocked-ads/export")
+async def export_blocked_ads(mac: str = "", q: str = "") -> Response:
+    csv_data = await asyncio.to_thread(monitor.export_blocked_ads_csv, mac or None, q)
+    return Response(
+        content=csv_data,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="wifi-pulse-blocked-ads.csv"'},
+    )
+
+
+@app.get("/api/demo/dns-shield/blocked-ads")
+async def get_demo_blocked_ads(
+    mac: str = "",
+    q: str = "",
+    limit: int = 100,
+    offset: int = 0,
+) -> dict[str, Any]:
+    return demo_preview.get_blocked_ads(
+        mac=mac or None,
+        search=q,
+        limit=max(1, min(limit, 500)),
+        offset=max(0, offset),
+    )
+
+
+@app.get("/api/demo/dns-shield/blocked-ads/export")
+async def export_demo_blocked_ads(mac: str = "", q: str = "") -> Response:
+    csv_data = demo_preview.export_blocked_ads_csv(mac=mac or None, search=q)
+    return Response(
+        content=csv_data,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="wifi-pulse-blocked-ads-demo.csv"'},
+    )
+
+
+@app.post("/api/router/bounce-wifi")
+async def post_router_bounce_wifi() -> dict[str, Any]:
+    return await asyncio.to_thread(monitor.refresh_all_devices_dns)
+
+
+@app.post("/api/demo/router/bounce-wifi")
+async def post_demo_router_bounce_wifi() -> dict[str, Any]:
+    return demo_preview.refresh_all_devices_dns()
+
+
 @app.post("/api/router/lan-dns")
 async def toggle_router_lan_dns(body: LanDnsBody) -> dict[str, Any]:
     if not IS_DEMO_SERVER and router is not None and not router.capabilities.dhcp_dns_control:
         return {"ok": False, "error": "Router DHCP DNS control is not available in Universal LAN Mode"}
     target: str | bool = body.mode if body.mode is not None else bool(body.enabled)
     return await asyncio.to_thread(monitor.set_router_lan_dns, target)
+
+
+@app.post("/api/dns/fix-all")
+async def post_dns_fix_all(body: FixDnsBody | None = None) -> dict[str, Any]:
+    refresh = bool(body.refresh_devices) if body else False
+    return await asyncio.to_thread(monitor.fix_all_dns, refresh)
+
+
+@app.post("/api/demo/dns/fix-all")
+async def post_demo_dns_fix_all(body: FixDnsBody | None = None) -> dict[str, Any]:
+    refresh = bool(body.refresh_devices) if body else False
+    return demo_preview.fix_all_dns(refresh)
 
 
 @app.post("/api/polling")
@@ -451,8 +763,133 @@ async def reset_sessions() -> dict[str, Any]:
     return {"ok": True}
 
 
+@app.get("/api/lan-auth/status")
+async def get_lan_auth_status(request: Request) -> dict[str, Any]:
+    client_host = request.client.host if request.client else "127.0.0.1"
+    is_local = _is_loopback_host(client_host)
+    cfg = await asyncio.to_thread(monitor.get_lan_access_config)
+    authed = is_local or _verify_lan_cookie(request.cookies.get(_PIN_COOKIE_NAME))
+    return {
+        "is_local": is_local,
+        "lan_enabled": bool(cfg.get("enabled")),
+        "authenticated": authed,
+    }
+
+
+@app.post("/api/lan-auth/login")
+async def post_lan_auth_login(body: LanPinBody) -> Response:
+    ok = await asyncio.to_thread(monitor.verify_lan_pin, body.pin)
+    if not ok:
+        raise HTTPException(status_code=401, detail="Incorrect PIN")
+    resp = JSONResponse({"ok": True})
+    resp.set_cookie(
+        _PIN_COOKIE_NAME,
+        _sign_lan_cookie(),
+        httponly=True,
+        samesite="lax",
+        max_age=7 * 86400,
+    )
+    return resp
+
+
+@app.post("/api/lan-auth/logout")
+async def post_lan_auth_logout() -> Response:
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(_PIN_COOKIE_NAME)
+    return resp
+
+
+@app.get("/api/lan-access")
+async def get_lan_access() -> dict[str, Any]:
+    return await asyncio.to_thread(monitor.get_lan_access_config)
+
+
+@app.post("/api/lan-access")
+async def post_lan_access(request: Request, body: LanAccessBody) -> dict[str, Any]:
+    client_host = request.client.host if request.client else "127.0.0.1"
+    if not _is_loopback_host(client_host):
+        raise HTTPException(status_code=403, detail="LAN Phone Access settings can only be changed from This PC")
+    return await asyncio.to_thread(monitor.set_lan_access_config, enabled=body.enabled, pin=body.pin)
+
+
+@app.get("/api/guest-wifi")
+async def get_guest_wifi() -> dict[str, Any]:
+    return await asyncio.to_thread(monitor.get_guest_wifi_state, True)
+
+
+@app.post("/api/guest-wifi")
+async def post_guest_wifi(body: GuestWifiBody) -> dict[str, Any]:
+    return await asyncio.to_thread(
+        monitor.set_guest_wifi,
+        enabled=body.enabled,
+        ssid=body.ssid,
+        password=body.password,
+        down_kbps=body.down_kbps,
+        up_kbps=body.up_kbps,
+        isolate_clients=body.isolate_clients,
+        allow_lan=body.allow_lan,
+        duration_min=body.duration_min,
+    )
+
+
+@app.get("/api/demo/guest-wifi")
+async def get_demo_guest_wifi() -> dict[str, Any]:
+    return demo_preview.get_guest_wifi_state(True)
+
+
+@app.post("/api/demo/guest-wifi")
+async def post_demo_guest_wifi(body: GuestWifiBody) -> dict[str, Any]:
+    return demo_preview.set_guest_wifi(
+        enabled=body.enabled,
+        ssid=body.ssid,
+        password=body.password,
+        down_kbps=body.down_kbps,
+        up_kbps=body.up_kbps,
+        isolate_clients=body.isolate_clients,
+        allow_lan=body.allow_lan,
+        duration_min=body.duration_min,
+    )
+
+
+@app.get("/api/local-domains")
+async def get_local_domains() -> dict[str, Any]:
+    records = await asyncio.to_thread(monitor.get_local_dns_records)
+    return {"records": records}
+
+
+@app.post("/api/local-domains")
+async def post_local_domain(body: LocalDomainBody) -> dict[str, Any]:
+    return await asyncio.to_thread(monitor.add_local_dns_record, body.hostname, body.ip, body.label)
+
+
+@app.delete("/api/local-domains")
+async def delete_local_domain(body: LocalDomainBody) -> dict[str, Any]:
+    return await asyncio.to_thread(monitor.delete_local_dns_record, body.hostname)
+
+
+@app.get("/api/demo/local-domains")
+async def get_demo_local_domains() -> dict[str, Any]:
+    return {"records": demo_preview.get_local_dns_records()}
+
+
+@app.post("/api/demo/local-domains")
+async def post_demo_local_domain(body: LocalDomainBody) -> dict[str, Any]:
+    return demo_preview.add_local_dns_record(body.hostname, body.ip, body.label)
+
+
+@app.delete("/api/demo/local-domains")
+async def delete_demo_local_domain(body: LocalDomainBody) -> dict[str, Any]:
+    return demo_preview.delete_local_dns_record(body.hostname)
+
+
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket) -> None:
+    client_host = ws.client.host if ws.client else "127.0.0.1"
+    if not _is_loopback_host(client_host):
+        cfg = monitor.get_lan_access_config()
+        if not cfg.get("enabled") or not _verify_lan_cookie(ws.cookies.get(_PIN_COOKIE_NAME)):
+            await ws.close(code=4401)
+            return
     await ws.accept()
     q = monitor.subscribe()
     try:
@@ -475,4 +912,4 @@ if __name__ == "__main__":
     parser.add_argument("--mode", choices=("auto", "tplink", "generic"), default=settings.router_mode, help="Router adapter mode")
     parser.add_argument("--port", type=int, default=settings.port, help="HTTP server port")
     args = parser.parse_args()
-    uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
+    uvicorn.run(app, host="0.0.0.0", port=args.port, log_level="warning")

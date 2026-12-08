@@ -547,6 +547,12 @@ def fix_pc_dns() -> dict[str, Any]:
 
     safe_ps = adapter.replace("'", "''")
     ps_script = (
+        f"$guid = (Get-NetAdapter -Name '{safe_ps}' -ErrorAction SilentlyContinue).InterfaceGuid; "
+        f"if ($guid) {{ "
+        f"$reg = 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\' + $guid; "
+        f"Set-ItemProperty -Path $reg -Name ProfileNameServer -Value '' -ErrorAction SilentlyContinue; "
+        f"Get-ChildItem $reg -ErrorAction SilentlyContinue | ForEach-Object {{ Set-ItemProperty -Path $_.PSPath -Name ProfileNameServer -Value '' -ErrorAction SilentlyContinue }} "
+        f"}}; "
         f"Set-DnsClientServerAddress -InterfaceAlias '{safe_ps}' -ResetServerAddresses; "
         f"ipconfig /renew '{safe_ps}'; "
         f"ipconfig /flushdns"
@@ -765,3 +771,34 @@ def save_router_config(
         "router_host": host,
         "has_env_router_pass": _has_env_router_pass(env_path),
     }
+
+
+def ensure_lan_web_firewall(port: int = 8765, enabled: bool = True) -> dict[str, Any]:
+    """Allow or remove inbound LocalSubnet TCP access on the dashboard web port."""
+    if sys.platform != "win32":
+        return {"ok": True, "platform": sys.platform}
+    if not is_admin():
+        return {"ok": False, "needs_admin": True}
+    rule_name = f"WiFi Pulse LAN Dashboard (TCP {int(port)})"
+    if enabled:
+        _run_quiet(["netsh", "advfirewall", "firewall", "delete", "rule", f"name={rule_name}"], timeout=6.0)
+        rc, _out, err = _run_quiet(
+            [
+                "netsh",
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                f"name={rule_name}",
+                "dir=in",
+                "action=allow",
+                "protocol=TCP",
+                f"localport={int(port)}",
+                "remoteip=LocalSubnet",
+                "profile=any",
+            ],
+            timeout=6.0,
+        )
+        return {"ok": rc == 0, "error": err.strip() if rc != 0 else None}
+    rc, _out, err = _run_quiet(["netsh", "advfirewall", "firewall", "delete", "rule", f"name={rule_name}"], timeout=6.0)
+    return {"ok": True}

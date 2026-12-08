@@ -3,27 +3,47 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import hashlib
+import hmac
+import io
+import ipaddress
 import re
+import secrets
 import statistics
+import subprocess
+import sys
 import threading
 import time
 from collections import deque
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from activity import (
     attribute_device_traffic,
+    canonical_site_for_service,
+    clean_visited_site,
     collapse_clean_visits,
     compute_category_breakdown,
     infer_device_activity,
 )
-from config import settings
+from config import DATA_DIR, settings
 from db import MonitorDB
+from dns_filter import (
+    APP_CATALOG_BY_ID,
+    DNSFilterEngine,
+    classify_ad_network,
+    classify_tracker_domain,
+    compute_privacy_grade,
+    normalize_domain,
+)
 from dns_logger import LocalDNSServer, resolve_lan_ip
 from local_connections import LocalConnectionsTracker
 from local_telemetry import get_local_nic_bytes, get_local_wifi_phy, lookup_vendor, ping_host
+from qr_svg import make_qr_svg, wifi_qr_payload
 from routers.base import RouterAdapter
+from setup_helper import ensure_lan_web_firewall
 
 _RECONNECT_RESET_SEC = 90.0
 _PUBLIC_DOH_DNS = frozenset({
@@ -170,6 +190,9 @@ class NetworkMonitor:
         self._router_dhcp_dns_raw: str = ""
         self._strict_dns_active: bool = False
         self._auto_reverted_for_sleep: bool = False
+        self._sleep_restore_mode: str = "fallback"
+        self._event_loop: asyncio.AbstractEventLoop | None = None
+        self._last_dns_health_check: float = 0.0
         self._rekeyed_ip_macs: set[tuple[str, str]] = set()
         self._dns_feed: deque[dict[str, Any]] = deque(maxlen=200)
         self._last_visit_ts: dict[tuple[str, str], float] = {}
@@ -187,8 +210,17 @@ class NetworkMonitor:
         self._dns_blocked: dict[str, dict[str, Any]] = {
             row["mac"]: row for row in self.db.get_dns_blocked_devices()
         }
+        self._bandwidth_caps: dict[str, dict[str, Any]] = self.db.get_bandwidth_caps()
+        self._router_tc_info: dict[str, Any] = {}
+        self._last_tc_poll: float = 0.0
+        self._guest_wifi_cache: dict[str, Any] = {}
+        self._last_guest_poll: float = 0.0
+        self._guest_timer: threading.Timer | None = None
+        self._guest_expires_at: float | None = None
         self._router_banned: dict[str, dict[str, Any]] = {}
         self._last_ban_poll: float = 0.0
+        self._local_dns_cache: list[str] = []
+        self._last_local_dns_poll: float = 0.0
         self._kick_timers: dict[str, threading.Timer] = {}
         self._kicking_until: dict[str, float] = {}
 
@@ -223,12 +255,16 @@ class NetworkMonitor:
         bind_ip = settings.dns_bind_ip
         if not bind_ip or bind_ip == "auto":
             bind_ip = resolve_lan_ip(settings.router_host)
+        self.dns_filter = DNSFilterEngine(DATA_DIR / "adblock_hosts.txt")
+        self._sync_dns_filter()
         self.dns_server = LocalDNSServer(
             bind_ip=bind_ip,
             port=settings.dns_port,
             upstreams=settings.dns_upstreams,
             on_query=self._on_dns_query,
+            filter_check=self.dns_filter.check_query,
         )
+        self._sync_local_dns_records()
         self.connections_tracker = LocalConnectionsTracker(dns_ip_lookup=self.dns_server.lookup_ip)
 
         self._history_cache: deque[dict[str, Any]] = deque(
@@ -276,7 +312,47 @@ class NetworkMonitor:
     def get_state(self) -> dict[str, Any]:
         return self._latest_state
 
-    def _on_dns_query(self, ts: float, client_ip: str, domain: str, qtype: int, service: str) -> None:
+    def _resolve_ad_context(self, mac: str, ts: float, ad_domain: str) -> tuple[str, str]:
+        """Infer the active website and service on a device when an ad DNS query occurred."""
+        recent = list(self._dev_recent_queries.get(mac) or ())
+        for q in reversed(recent):
+            age = ts - float(q.get("ts") or 0.0)
+            if age < 0 or age > 120.0:
+                continue
+            q_dom = str(q.get("domain") or "")
+            if q_dom == ad_domain:
+                continue
+            cleaned = clean_visited_site(q_dom, str(q.get("service") or ""))
+            if cleaned is not None:
+                return cleaned[0], cleaned[1]
+
+        act = self._dev_activity.get(mac)
+        if act and act.get("category") not in (None, "", "Idle") and act.get("service"):
+            svc = str(act["service"])
+            return canonical_site_for_service(svc), svc
+
+        for q in reversed(recent):
+            age = ts - float(q.get("ts") or 0.0)
+            if age < 0 or age > 300.0:
+                continue
+            q_dom = str(q.get("domain") or "")
+            if q_dom == ad_domain:
+                continue
+            cleaned = clean_visited_site(q_dom, str(q.get("service") or ""))
+            if cleaned is not None:
+                return cleaned[0], cleaned[1]
+
+        return "", "Background / Idle"
+
+    def _on_dns_query(
+        self,
+        ts: float,
+        client_ip: str,
+        domain: str,
+        qtype: int,
+        service: str,
+        blocked_reason: str = "",
+    ) -> None:
         matches = [d for d in self._devices.values() if d.get("ip") == client_ip]
         matched_dev = next((d for d in matches if d.get("is_online")), None)
         if matched_dev is None and matches:
@@ -289,19 +365,36 @@ class NetworkMonitor:
             if matched_dev
             else client_ip
         )
-        self.db.record_device_domain(mac, domain, service, ts)
-        self._dev_recent_queries.setdefault(mac, deque(maxlen=60)).append({
-            "ts": ts,
-            "domain": domain,
-            "service": service,
-        })
-        visit_key = (mac, domain)
+        if not blocked_reason:
+            self.db.record_device_domain(mac, domain, service, ts)
+            self._dev_recent_queries.setdefault(mac, deque(maxlen=60)).append({
+                "ts": ts,
+                "domain": domain,
+                "service": service,
+            })
+        visit_key = (mac, domain, blocked_reason)
         last_t = self._last_visit_ts.get(visit_key, 0.0)
-        if ts - last_t >= 10.0:
+        dedupe_sec = 3.0 if blocked_reason else 10.0
+        if ts - last_t >= dedupe_sec:
             self._last_visit_ts[visit_key] = ts
             if len(self._last_visit_ts) > 5000:
                 self._last_visit_ts.clear()
-            self.db.record_dns_visit(ts, mac, client_ip, domain, service, qtype)
+            self.db.record_dns_visit(ts, mac, client_ip, domain, service, qtype, blocked_reason=blocked_reason)
+            if blocked_reason in ("Blocked (Ad)", "Blocked (Tracker)"):
+                ctx_site, ctx_service = self._resolve_ad_context(mac, ts, domain)
+                ad_network = classify_ad_network(domain)
+                self.db.record_blocked_ad(
+                    ts=ts,
+                    mac=mac,
+                    client_ip=client_ip,
+                    device_name=dev_name,
+                    ad_domain=domain,
+                    ad_network=ad_network,
+                    blocked_reason=blocked_reason,
+                    context_site=ctx_site,
+                    context_service=ctx_service,
+                    qtype=qtype,
+                )
         self._dns_feed.appendleft({
             "ts": ts,
             "client_ip": client_ip,
@@ -310,6 +403,7 @@ class NetworkMonitor:
             "domain": domain,
             "service": service,
             "qtype": qtype,
+            "blocked_reason": blocked_reason,
         })
 
     def get_dns_feed(self, limit: int = 80) -> dict[str, Any]:
@@ -320,6 +414,338 @@ class NetworkMonitor:
 
     def get_local_connections(self) -> list[dict[str, Any]]:
         return self.connections_tracker.snapshot(limit=80)
+
+    def _sync_dns_filter(self) -> None:
+        ad_on = self.db.get_shield_setting("adblock_enabled", "0") == "1"
+        custom_rules = self.db.get_all_custom_rules()
+        device_rules = self.db.get_all_device_rules()
+        self.dns_filter.reload_state(
+            adblock_enabled=ad_on,
+            custom_rules=custom_rules,
+            device_rules=device_rules,
+        )
+        ip_map: dict[str, str] = {}
+        for dev in self._devices.values():
+            ip = str(dev.get("ip") or "").strip()
+            mac = str(dev.get("mac") or "").strip()
+            if ip and mac:
+                ip_map[ip] = mac
+        if self._local_mac:
+            ip_map["127.0.0.1"] = self._local_mac
+        self.dns_filter.update_ip_map(ip_map)
+
+    def get_dns_shield_state(self) -> dict[str, Any]:
+        return self.dns_filter.status_dict(self.db.get_blocked_counts_today())
+
+    def get_blocked_ads(
+        self,
+        mac: str | None = None,
+        search: str = "",
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        return self.db.get_blocked_ads(mac=mac, search=search, limit=limit, offset=offset)
+
+    def export_blocked_ads_csv(self, mac: str | None = None, search: str = "") -> str:
+        rows = self.db.get_all_blocked_ads_for_export(mac=mac, search=search)
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow([
+            "Local Time",
+            "UTC ISO Time",
+            "Device",
+            "MAC",
+            "IP",
+            "While Using (Service)",
+            "While Using (Website)",
+            "Ad Network / Target",
+            "Blocked Ad Domain",
+            "Reason",
+        ])
+        for r in rows:
+            ts_val = float(r.get("ts") or 0.0)
+            local_str = datetime.fromtimestamp(ts_val).strftime("%Y-%m-%d %H:%M:%S") if ts_val else ""
+            utc_str = datetime.fromtimestamp(ts_val, tz=timezone.utc).isoformat() if ts_val else ""
+            writer.writerow([
+                local_str,
+                utc_str,
+                r.get("device_name") or "",
+                r.get("mac") or "",
+                r.get("client_ip") or "",
+                r.get("context_service") or "",
+                r.get("context_site") or "",
+                r.get("ad_network") or "",
+                r.get("ad_domain") or "",
+                r.get("blocked_reason") or "Blocked (Ad)",
+            ])
+        return buf.getvalue()
+
+    def set_adblock_enabled(self, enabled: bool) -> dict[str, Any]:
+        self.db.set_shield_setting("adblock_enabled", "1" if enabled else "0")
+        self._sync_dns_filter()
+        return {"ok": True, "dns_shield": self.get_dns_shield_state()}
+
+    def update_adblock_list(self) -> dict[str, Any]:
+        res = self.dns_filter.download_stevenblack_list()
+        if not res.get("ok"):
+            return res
+        return {"ok": True, **res, "dns_shield": self.get_dns_shield_state()}
+
+    def add_custom_dns_rule(self, scope: str, domain: str, action: str = "block") -> dict[str, Any]:
+        norm = normalize_domain(domain)
+        if not norm:
+            return {"ok": False, "error": "Enter a valid domain name (e.g. tiktok.com)"}
+        act = "allow" if (action or "").strip().lower() == "allow" else "block"
+        clean_scope = "global" if (not scope or scope.strip().lower() == "global") else scope.replace("-", ":").upper().strip()
+        if act == "allow":
+            clean_scope = "global"
+        self.db.add_custom_rule(clean_scope, norm, act)
+        self._sync_dns_filter()
+        out: dict[str, Any] = {"ok": True, "domain": norm, "scope": clean_scope, "action": act, "dns_shield": self.get_dns_shield_state()}
+        if clean_scope != "global":
+            out["device_rules"] = self.dns_filter.get_device_rule_summary(clean_scope)
+        return out
+
+    def remove_custom_dns_rule(self, scope: str, domain: str, action: str = "block") -> dict[str, Any]:
+        norm = normalize_domain(domain) or domain.lower().strip(".")
+        act = "allow" if (action or "").strip().lower() == "allow" else "block"
+        clean_scope = "global" if (not scope or scope.strip().lower() == "global") else scope.replace("-", ":").upper().strip()
+        if act == "allow":
+            clean_scope = "global"
+        self.db.remove_custom_rule(clean_scope, norm, act)
+        self._sync_dns_filter()
+        out: dict[str, Any] = {"ok": True, "dns_shield": self.get_dns_shield_state()}
+        if clean_scope != "global":
+            out["device_rules"] = self.dns_filter.get_device_rule_summary(clean_scope)
+        return out
+
+    def set_device_filter_rules(
+        self,
+        mac: str,
+        blocked_apps: list[str] | None = None,
+        adblock_bypass: bool | None = None,
+        block_trackers: bool | None = None,
+    ) -> dict[str, Any]:
+        clean_mac = mac.replace("-", ":").upper().strip()
+        cur = self.dns_filter.get_device_rule_summary(clean_mac)
+        apps = (
+            [a for a in blocked_apps if a in APP_CATALOG_BY_ID]
+            if blocked_apps is not None
+            else cur["blocked_apps"]
+        )
+        bypass = bool(adblock_bypass) if adblock_bypass is not None else bool(cur["adblock_bypass"])
+        blk_trk = bool(block_trackers) if block_trackers is not None else bool(cur.get("block_trackers"))
+        self.db.set_device_rules(clean_mac, apps, bypass, block_trackers=blk_trk)
+        self._sync_dns_filter()
+        return {
+            "ok": True,
+            "mac": clean_mac,
+            "device_rules": self.dns_filter.get_device_rule_summary(clean_mac),
+            "dns_shield": self.get_dns_shield_state(),
+        }
+
+    def set_device_block_trackers(self, mac: str, enabled: bool) -> dict[str, Any]:
+        clean_mac = mac.replace("-", ":").upper().strip()
+        if not re.match(r"^(?:[0-9A-F]{2}:){5}[0-9A-F]{2}$", clean_mac):
+            return {"ok": False, "error": "Invalid MAC address"}
+        return self.set_device_filter_rules(clean_mac, block_trackers=bool(enabled))
+
+    def get_spy_o_meter(self, hours: int = 24) -> dict[str, Any]:
+        """Compute per-device Spy-O-Meter privacy & tracker grades from DNS history."""
+        clamped_hours = 0 if hours == 0 else max(1, min(int(hours), 8760))
+        rows = self.db.get_spy_o_meter_rows(hours=clamped_hours)
+        extra_ads = self.dns_filter.get_cached_ad_domains()
+
+        db_devs = self.db.load_devices()
+        dev_stats: dict[str, dict[str, Any]] = {}
+
+        def _ensure_dev(mac_key: str) -> dict[str, Any]:
+            if mac_key not in dev_stats:
+                live = self._devices.get(mac_key) or {}
+                stored = db_devs.get(mac_key) or {}
+                info = live or stored
+                rules = self.dns_filter.get_device_rule_summary(mac_key) if ":" in mac_key else {}
+                name = str(
+                    info.get("nickname")
+                    or info.get("hostname")
+                    or info.get("ip")
+                    or mac_key
+                )
+                dev_stats[mac_key] = {
+                    "mac": mac_key,
+                    "display_name": name,
+                    "vendor": str(info.get("vendor") or ""),
+                    "band": str(info.get("band") or ""),
+                    "is_online": bool(live.get("is_online")),
+                    "is_this_pc": bool(self._local_mac and mac_key == self._local_mac),
+                    "block_trackers": bool(rules.get("block_trackers")),
+                    "adblock_bypass": bool(rules.get("adblock_bypass")),
+                    "total_queries": 0,
+                    "tracker_queries": 0,
+                    "blocked_tracker_queries": 0,
+                    "unique_trackers_set": set(),
+                    "unique_leaked_set": set(),
+                    "category_counts": {
+                        "Smart TV / CTV": 0,
+                        "OS & Device Telemetry": 0,
+                        "Ad Networks": 0,
+                        "App Analytics & SDKs": 0,
+                    },
+                    "top_trackers_map": {},
+                }
+            return dev_stats[mac_key]
+
+        for r in rows:
+            mac_key = str(r.get("mac") or "").strip()
+            if not mac_key or mac_key.startswith("IP:"):
+                continue
+            ds = _ensure_dev(mac_key)
+            total_hits = int(r.get("total_hits") or 0)
+            trk_blocked = int(r.get("tracker_blocked_hits") or 0)
+            ds["total_queries"] += total_hits
+
+            dom = str(r.get("domain") or "").lower().strip(".")
+            cls = classify_tracker_domain(dom, extra_ad_domains=extra_ads)
+            if cls is None:
+                continue
+
+            leaked = max(0, total_hits - trk_blocked)
+            ds["tracker_queries"] += total_hits
+            ds["blocked_tracker_queries"] += trk_blocked
+            ds["unique_trackers_set"].add(dom)
+            if leaked > 0:
+                ds["unique_leaked_set"].add(dom)
+            cat = cls["category"]
+            ds["category_counts"][cat] = ds["category_counts"].get(cat, 0) + total_hits
+            prev_t = ds["top_trackers_map"].get(dom)
+            if prev_t is None:
+                ds["top_trackers_map"][dom] = {
+                    "domain": dom,
+                    "network": cls["network"],
+                    "category": cat,
+                    "hits": total_hits,
+                    "blocked": trk_blocked,
+                }
+            else:
+                prev_t["hits"] += total_hits
+                prev_t["blocked"] += trk_blocked
+
+        for m, live_d in self._devices.items():
+            if live_d.get("is_online") and m not in dev_stats:
+                _ensure_dev(m)
+
+        cat_totals = {
+            "Smart TV / CTV": 0,
+            "OS & Device Telemetry": 0,
+            "Ad Networks": 0,
+            "App Analytics & SDKs": 0,
+        }
+        devices_out: list[dict[str, Any]] = []
+        tot_q = 0
+        tot_trk = 0
+        tot_blk = 0
+
+        for ds in dev_stats.values():
+            tq = ds["total_queries"]
+            trq = ds["tracker_queries"]
+            bq = ds["blocked_tracker_queries"]
+            lq = max(0, trq - bq)
+            tot_q += tq
+            tot_trk += trq
+            tot_blk += bq
+            for k, v in ds["category_counts"].items():
+                cat_totals[k] = cat_totals.get(k, 0) + v
+
+            g = compute_privacy_grade(tq, trq, bq, len(ds["unique_leaked_set"]))
+            top_list = sorted(
+                ds["top_trackers_map"].values(),
+                key=lambda x: (-x["hits"], x["domain"]),
+            )[:6]
+            devices_out.append({
+                "mac": ds["mac"],
+                "display_name": ds["display_name"],
+                "vendor": ds["vendor"],
+                "band": ds["band"],
+                "is_online": ds["is_online"],
+                "is_this_pc": ds["is_this_pc"],
+                "block_trackers": ds["block_trackers"],
+                "adblock_bypass": ds["adblock_bypass"],
+                "total_queries": tq,
+                "tracker_queries": trq,
+                "blocked_tracker_queries": bq,
+                "leaked_tracker_queries": lq,
+                "tracker_pct": round((trq / tq) * 100.0, 1) if tq > 0 else 0.0,
+                "leak_pct": round((lq / tq) * 100.0, 1) if tq > 0 else 0.0,
+                "unique_trackers": len(ds["unique_trackers_set"]),
+                "score": g["score"],
+                "grade": g["grade"],
+                "grade_label": g["label"],
+                "category_counts": ds["category_counts"],
+                "top_trackers": top_list,
+            })
+
+        devices_out.sort(
+            key=lambda x: (
+                x["score"] is None,
+                x["score"] if x["score"] is not None else 999,
+                -x["tracker_queries"],
+                x["display_name"].lower(),
+            )
+        )
+
+        graded = [d for d in devices_out if d["score"] is not None]
+        if graded:
+            house_score = round(sum(d["score"] for d in graded) / len(graded))
+            hg = compute_privacy_grade(max(10, tot_q), tot_trk, tot_blk, 0)
+            # Blend average device score with household tracker ratio
+            house_grade = compute_privacy_grade(
+                100,
+                max(0, round((100 - house_score) / 2.2)),
+                0,
+                0,
+            )["grade"]
+            if house_score >= 95:
+                house_grade = "A+"
+            elif house_score >= 88:
+                house_grade = "A"
+            elif house_score >= 76:
+                house_grade = "B"
+            elif house_score >= 60:
+                house_grade = "C"
+            elif house_score >= 42:
+                house_grade = "D"
+            else:
+                house_grade = "F"
+            _ = hg
+        else:
+            house_score = None
+            house_grade = "—"
+
+        noisiest = max(devices_out, key=lambda x: (x["tracker_queries"], x["leaked_tracker_queries"]), default=None)
+        leakiest_out = (
+            {
+                "mac": noisiest["mac"],
+                "display_name": noisiest["display_name"],
+                "tracker_queries": noisiest["tracker_queries"],
+                "grade": noisiest["grade"],
+            }
+            if noisiest and noisiest["tracker_queries"] > 0
+            else None
+        )
+
+        return {
+            "hours": clamped_hours,
+            "household_score": house_score,
+            "household_grade": house_grade,
+            "total_queries": tot_q,
+            "total_tracker_hits": tot_trk,
+            "total_blocked_hits": tot_blk,
+            "total_leaked_hits": max(0, tot_trk - tot_blk),
+            "tracker_pct": round((tot_trk / tot_q) * 100.0, 1) if tot_q > 0 else 0.0,
+            "leakiest_device": leakiest_out,
+            "category_totals": cat_totals,
+            "devices": devices_out,
+        }
 
     def _dhcp_dns_info(self) -> dict[str, Any]:
         parts = [p.strip() for p in self._router_dhcp_dns_raw.split(",") if p.strip() and p.strip() != "0.0.0.0"]
@@ -390,6 +816,8 @@ class NetworkMonitor:
 
         if ok and actual:
             self._router_dhcp_dns_raw = actual
+        if ok and norm_mode in ("fallback", "strict", "default"):
+            self.db.set_shield_setting("desired_router_dns_mode", norm_mode)
         info = self._dhcp_dns_info()
         return {"ok": ok, "reserved": reserved, "error": err, **info}
 
@@ -398,6 +826,7 @@ class NetworkMonitor:
         info = self._dhcp_dns_info()
         if not (self._strict_dns_active or info.get("pointing_to_this_pc")):
             return False
+        prev_mode = "strict" if (self._strict_dns_active or info.get("mode") == "strict") else "fallback"
         try:
             ok, actual, _ = self.router.set_lan_dhcp_dns("8.8.8.8", "1.1.1.1")
             if ok:
@@ -408,21 +837,96 @@ class NetworkMonitor:
                 self._strict_dns_active = False
                 if for_sleep:
                     self._auto_reverted_for_sleep = True
+                    self._sleep_restore_mode = prev_mode
                 return True
         except Exception:
             pass
         return False
 
-    def restore_lan_dns_on_wake(self) -> bool:
-        """Re-apply strict LAN DNS after Windows wakes if we auto-reverted before sleep."""
-        if not self._auto_reverted_for_sleep:
-            return False
-        self._auto_reverted_for_sleep = False
+    def _schedule_dns_rebind(self) -> None:
+        """Schedule a thread-safe rebind of LocalDNSServer to the active LAN IP."""
+        if not settings.dns_enabled or self._event_loop is None:
+            return
+        bind_ip = settings.dns_bind_ip
+        if not bind_ip or bind_ip == "auto":
+            bind_ip = resolve_lan_ip(settings.router_host)
+        target_ip = bind_ip if (bind_ip and bind_ip != "127.0.0.1") else None
         try:
-            res = self.set_router_lan_dns("strict")
-            return bool(res.get("ok"))
+            asyncio.run_coroutine_threadsafe(self.dns_server.restart(target_ip), self._event_loop)
         except Exception:
+            pass
+
+    def restore_lan_dns_on_wake(self) -> bool:
+        """Re-apply preferred LAN DNS after Windows wakes, retrying while Wi-Fi reconnects."""
+        if not self._auto_reverted_for_sleep:
+            self._schedule_dns_rebind()
             return False
+        target_mode = self._sleep_restore_mode or self.db.get_shield_setting("desired_router_dns_mode", "fallback")
+        if target_mode not in ("fallback", "strict"):
+            target_mode = "fallback"
+        for _attempt in range(6):
+            time.sleep(5.0)
+            try:
+                res = self.set_router_lan_dns(target_mode)
+                if res.get("ok"):
+                    self._auto_reverted_for_sleep = False
+                    self._schedule_dns_rebind()
+                    return True
+            except Exception:
+                pass
+        self._auto_reverted_for_sleep = False
+        self._schedule_dns_rebind()
+        return False
+
+    def fix_all_dns(self, refresh_devices: bool = False) -> dict[str, Any]:
+        """Reset This PC's DNS override to Automatic and point Router LAN DNS back to WiFi Pulse."""
+        from setup_helper import fix_pc_dns
+
+        pc_res = fix_pc_dns()
+        self._last_local_dns_poll = 0.0
+
+        desired = self.db.get_shield_setting("desired_router_dns_mode", "fallback")
+        target_mode = "strict" if desired == "strict" else "fallback"
+
+        if self.router.capabilities.dhcp_dns_control:
+            router_res = self.set_router_lan_dns(target_mode)
+        else:
+            router_res = {
+                "ok": bool(pc_res.get("ok")),
+                "error": None if pc_res.get("ok") else pc_res.get("error"),
+            }
+
+        self._schedule_dns_rebind()
+        refreshed = False
+        if refresh_devices and router_res.get("ok"):
+            bounce_res = self.refresh_all_devices_dns()
+            refreshed = bool(bounce_res.get("ok"))
+
+        return {
+            "ok": bool(router_res.get("ok")),
+            "pc_dns": pc_res,
+            "router_dns": router_res,
+            "refreshed_devices": refreshed,
+            "mode": target_mode,
+            "error": router_res.get("error") or pc_res.get("error"),
+        }
+
+    def refresh_all_devices_dns(self) -> dict[str, Any]:
+        """Bounce router Wi-Fi radios so LAN devices renew DHCP & pick up local DNS."""
+        res = self.router.bounce_wifi_radios()
+        if res.get("ok") and sys.platform == "win32":
+            def _renew_local_pc() -> None:
+                time.sleep(10.0)
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                try:
+                    subprocess.run(["ipconfig", "/renew"], capture_output=True, timeout=15, creationflags=flags)
+                    subprocess.run(["ipconfig", "/flushdns"], capture_output=True, timeout=5, creationflags=flags)
+                except Exception:
+                    pass
+                self._schedule_dns_rebind()
+
+            threading.Thread(target=_renew_local_pc, name="pc-dhcp-renew", daemon=True).start()
+        return res
 
     def set_router(self, new_router: RouterAdapter) -> None:
         """Hot-swap the active router adapter (e.g. Universal Mode -> TP-Link Mode)."""
@@ -483,6 +987,276 @@ class NetworkMonitor:
             self._dns_blocked.pop(clean_mac, None)
         self._sync_dns_blocked_ips()
         return {"ok": True, "mac": clean_mac, "dns_blocked": blocked}
+
+    def _build_bandwidth_control_state(self, dsl_info: dict[str, Any] | None = None) -> dict[str, Any]:
+        tc = self._router_tc_info or {}
+        dsl = dsl_info or {}
+        down_total = int(tc.get("down_total_kbps") or 0) or int(dsl.get("down_sync_kbps") or 0) or 72000
+        up_total = int(tc.get("up_total_kbps") or 0) or int(dsl.get("up_sync_kbps") or 0) or 15000
+        return {
+            "supported": bool(self.router.capabilities.bandwidth_control),
+            "enabled": bool(tc.get("enabled") or self._bandwidth_caps),
+            "down_total_kbps": down_total,
+            "up_total_kbps": up_total,
+            "capped_devices": list(self._bandwidth_caps.values()),
+        }
+
+    def set_bandwidth_cap(
+        self,
+        mac: str,
+        down_kbps: int,
+        up_kbps: int,
+        precedence: int = 5,
+    ) -> dict[str, Any]:
+        clean_mac = mac.replace("-", ":").upper().strip()
+        if not re.match(r"^(?:[0-9A-F]{2}:){5}[0-9A-F]{2}$", clean_mac):
+            return {"ok": False, "error": "Invalid MAC address"}
+        if not self.router.capabilities.bandwidth_control:
+            return {"ok": False, "error": "Bandwidth throttling is not supported in Universal LAN Mode"}
+        dev = self._devices.get(clean_mac, {})
+        ip = str(dev.get("ip") or "").strip()
+        if not ip:
+            return {"ok": False, "error": "Device has no known IPv4 address yet"}
+        name = str(dev.get("nickname") or dev.get("hostname") or clean_mac)
+        res = self.router.set_device_bandwidth_cap(
+            ip,
+            int(down_kbps),
+            int(up_kbps),
+            mac=clean_mac,
+            precedence=int(precedence),
+        )
+        if not res.get("ok"):
+            return res
+        eff_down = int(res.get("down_kbps") or down_kbps)
+        eff_up = int(res.get("up_kbps") or up_kbps)
+        eff_prec = int(res.get("precedence") or precedence)
+        self.db.set_bandwidth_cap(clean_mac, ip, name, eff_down, eff_up, eff_prec)
+        cap_obj = {
+            "mac": clean_mac,
+            "ip": ip,
+            "display_name": name,
+            "down_kbps": eff_down,
+            "up_kbps": eff_up,
+            "precedence": eff_prec,
+            "updated_at": time.time(),
+        }
+        self._bandwidth_caps[clean_mac] = cap_obj
+        self._last_tc_poll = 0.0
+        return {
+            "ok": True,
+            "mac": clean_mac,
+            "cap": cap_obj,
+            "bandwidth_control": self._build_bandwidth_control_state(),
+        }
+
+    def remove_bandwidth_cap(self, mac: str) -> dict[str, Any]:
+        clean_mac = mac.replace("-", ":").upper().strip()
+        if not re.match(r"^(?:[0-9A-F]{2}:){5}[0-9A-F]{2}$", clean_mac):
+            return {"ok": False, "error": "Invalid MAC address"}
+        cap = self._bandwidth_caps.get(clean_mac, {})
+        dev = self._devices.get(clean_mac, {})
+        ip = str(dev.get("ip") or cap.get("ip") or "").strip()
+        if ip and self.router.capabilities.bandwidth_control:
+            res = self.router.remove_device_bandwidth_cap(ip)
+            if not res.get("ok"):
+                return res
+        self.db.remove_bandwidth_cap(clean_mac)
+        self._bandwidth_caps.pop(clean_mac, None)
+        self._last_tc_poll = 0.0
+        return {
+            "ok": True,
+            "mac": clean_mac,
+            "bandwidth_control": self._build_bandwidth_control_state(),
+        }
+
+    def get_storage_stats(self) -> dict[str, Any]:
+        return self.db.get_storage_stats()
+
+    # --- Custom .home / .lan Local Domains ---
+    @staticmethod
+    def _normalize_local_hostname(raw: str) -> str:
+        s = (raw or "").strip().lower()
+        if not s:
+            return ""
+        if "://" in s:
+            s = s.split("://", 1)[1]
+        s = s.split("/", 1)[0].split(":", 1)[0].strip(".")
+        if not s:
+            return ""
+        if "." not in s:
+            s = f"{s}.home"
+        if not s.endswith((".home", ".lan")):
+            return ""
+        labels = s.split(".")
+        if len(labels) < 2 or any(not re.match(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$", lbl) for lbl in labels):
+            return ""
+        return s
+
+    def _sync_local_dns_records(self) -> None:
+        rows = self.db.get_local_dns_records()
+        if not rows:
+            bind_ip = self.dns_server.bind_ip or resolve_lan_ip(settings.router_host)
+            if bind_ip and bind_ip != "127.0.0.1":
+                self.db.upsert_local_dns_record("pulse.home", bind_ip, "WiFi Pulse Dashboard")
+            if settings.router_host:
+                self.db.upsert_local_dns_record("router.home", settings.router_host, "Router Admin")
+            rows = self.db.get_local_dns_records()
+        self.dns_server.set_local_records({r["hostname"]: r["ip"] for r in rows})
+
+    def get_local_dns_records(self) -> list[dict[str, Any]]:
+        return self.db.get_local_dns_records()
+
+    def add_local_dns_record(self, hostname: str, ip: str, label: str = "") -> dict[str, Any]:
+        norm = self._normalize_local_hostname(hostname)
+        if not norm:
+            return {"ok": False, "error": "Enter a valid .home or .lan hostname (e.g. jellyfin.home)"}
+        clean_ip = (ip or "").strip()
+        try:
+            addr = ipaddress.IPv4Address(clean_ip)
+        except ValueError:
+            return {"ok": False, "error": "Enter a valid IPv4 address (e.g. 192.168.1.50)"}
+        self.db.upsert_local_dns_record(norm, str(addr), label)
+        self._sync_local_dns_records()
+        return {"ok": True, "hostname": norm, "ip": str(addr), "records": self.get_local_dns_records()}
+
+    def delete_local_dns_record(self, hostname: str) -> dict[str, Any]:
+        clean = (hostname or "").lower().strip(".")
+        if not clean:
+            return {"ok": False, "error": "Missing hostname"}
+        self.db.delete_local_dns_record(clean)
+        self._sync_local_dns_records()
+        return {"ok": True, "records": self.get_local_dns_records()}
+
+    # --- LAN Phone Access + PIN Lock ---
+    def get_lan_session_secret(self) -> str:
+        secret = self.db.get_shield_setting("lan_session_secret", "")
+        if not secret:
+            secret = secrets.token_hex(32)
+            self.db.set_shield_setting("lan_session_secret", secret)
+        return secret
+
+    def get_lan_access_config(self) -> dict[str, Any]:
+        enabled = self.db.get_shield_setting("lan_access_enabled", "0") == "1"
+        has_pin = bool(self.db.get_shield_setting("lan_access_pin_hash", ""))
+        lan_ip = self.dns_server.bind_ip or resolve_lan_ip(settings.router_host)
+        url = f"http://{lan_ip}:{settings.port}"
+        return {
+            "enabled": enabled,
+            "has_pin": has_pin,
+            "lan_ip": lan_ip,
+            "port": settings.port,
+            "url": url,
+            "qr_svg": make_qr_svg(url, size=180) if lan_ip and lan_ip != "127.0.0.1" else "",
+        }
+
+    def set_lan_access_config(self, *, enabled: bool, pin: str | None = None) -> dict[str, Any]:
+        clean_pin = (pin or "").strip()
+        stored_hash = self.db.get_shield_setting("lan_access_pin_hash", "")
+        if clean_pin:
+            if len(clean_pin) < 4 or len(clean_pin) > 32:
+                return {"ok": False, "error": "PIN must be 4 to 32 characters"}
+            salt = secrets.token_hex(16)
+            digest = hashlib.pbkdf2_hmac("sha256", clean_pin.encode("utf-8"), salt.encode("ascii"), 100_000).hex()
+            stored_hash = f"{salt}:{digest}"
+            self.db.set_shield_setting("lan_access_pin_hash", stored_hash)
+        if enabled and not stored_hash:
+            return {"ok": False, "error": "Set a PIN (4+ characters) before enabling LAN Phone Access"}
+
+        self.db.set_shield_setting("lan_access_enabled", "1" if enabled else "0")
+        fw_res = ensure_lan_web_firewall(settings.port, enabled=enabled)
+        return {
+            "ok": True,
+            "firewall": fw_res,
+            "lan_access": self.get_lan_access_config(),
+        }
+
+    def verify_lan_pin(self, pin: str) -> bool:
+        stored = self.db.get_shield_setting("lan_access_pin_hash", "")
+        if not stored or ":" not in stored:
+            return False
+        salt, expected = stored.split(":", 1)
+        actual = hashlib.pbkdf2_hmac("sha256", (pin or "").strip().encode("utf-8"), salt.encode("ascii"), 100_000).hex()
+        return hmac.compare_digest(actual, expected)
+
+    # --- One-Click Guest Wi-Fi + QR Code + Auto-Off Timer ---
+    def _cancel_guest_timer(self) -> None:
+        if self._guest_timer is not None:
+            self._guest_timer.cancel()
+            self._guest_timer = None
+        self._guest_expires_at = None
+
+    def _auto_disable_guest_wifi(self) -> None:
+        try:
+            self.router.set_guest_wifi(enabled=False)
+        except Exception:
+            pass
+        finally:
+            self._guest_timer = None
+            self._guest_expires_at = None
+            self._last_guest_poll = 0.0
+
+    def get_guest_wifi_state(self, force: bool = False) -> dict[str, Any]:
+        if not self.router.capabilities.guest_wifi:
+            return {"supported": False, "enabled": False}
+        now = time.time()
+        if force or not self._guest_wifi_cache or (now - self._last_guest_poll >= 30.0):
+            self._last_guest_poll = now
+            self._guest_wifi_cache = self.router.get_guest_wifi()
+
+        st = dict(self._guest_wifi_cache)
+        saved_pw = self.db.get_shield_setting("guest_wifi_password", "")
+        saved_ssid = self.db.get_shield_setting("guest_wifi_ssid", "")
+        if not st.get("ssid") and saved_ssid:
+            st["ssid"] = saved_ssid
+        st["password"] = saved_pw if st.get("has_password") else ""
+        st["expires_at"] = self._guest_expires_at if (self._guest_expires_at and self._guest_expires_at > now and st.get("enabled")) else None
+        ssid_val = str(st.get("ssid") or saved_ssid or "TP-Link_Guest")
+        pw_val = st["password"] if st.get("has_password") else ""
+        st["qr_svg"] = make_qr_svg(wifi_qr_payload(ssid_val, pw_val), size=200) if ssid_val else ""
+        return st
+
+    def set_guest_wifi(
+        self,
+        *,
+        enabled: bool,
+        ssid: str = "",
+        password: str = "",
+        down_kbps: int = 0,
+        up_kbps: int = 0,
+        isolate_clients: bool = True,
+        allow_lan: bool = False,
+        duration_min: int = 0,
+    ) -> dict[str, Any]:
+        if not self.router.capabilities.guest_wifi:
+            return {"ok": False, "error": "Guest Wi-Fi is not supported by this router adapter"}
+        self._cancel_guest_timer()
+        res = self.router.set_guest_wifi(
+            enabled=enabled,
+            ssid=ssid,
+            password=password,
+            down_kbps=down_kbps,
+            up_kbps=up_kbps,
+            isolate_clients=isolate_clients,
+            allow_lan=allow_lan,
+        )
+        if not res.get("ok"):
+            return res
+        gw = res.get("guest_wifi") or {}
+        if gw:
+            self._guest_wifi_cache = gw
+            self._last_guest_poll = time.time()
+        if enabled:
+            if ssid.strip():
+                self.db.set_shield_setting("guest_wifi_ssid", ssid.strip())
+            self.db.set_shield_setting("guest_wifi_password", password or "")
+            if duration_min > 0:
+                sec = max(60, min(86400, int(duration_min) * 60))
+                self._guest_expires_at = time.time() + sec
+                t = threading.Timer(float(sec), self._auto_disable_guest_wifi)
+                t.daemon = True
+                self._guest_timer = t
+                t.start()
+        return {"ok": True, "guest_wifi": self.get_guest_wifi_state(force=True)}
 
     def _cancel_kick_timer(self, mac: str) -> None:
         t = self._kick_timers.pop(mac, None)
@@ -669,13 +1443,13 @@ class NetworkMonitor:
     def get_device_site_usage(self, mac: str, range_key: str = "today") -> dict[str, Any]:
         clean_mac = mac.replace("-", ":").upper().strip()
         rk = (range_key or "today").strip().lower()
-        if rk not in ("session", "today", "7d", "30d"):
+        if rk not in ("session", "today", "7d", "30d", "180d", "all"):
             rk = "today"
 
         if rk == "session":
             base_rows = [dict(r) for r in self._dev_site_session.get(clean_mac, {}).values()]
         else:
-            days_map = {"today": 1, "7d": 7, "30d": 30}
+            days_map = {"today": 1, "7d": 7, "30d": 30, "180d": 180, "all": 0}
             base_rows = self.db.get_device_site_usage(clean_mac, days=days_map[rk], limit=40)
 
         live_map = self._dev_site_rates.get(clean_mac, {})
@@ -756,6 +1530,7 @@ class NetworkMonitor:
         search: str = "",
         hide_noise: bool = False,
         clean_sites: bool = False,
+        blocked_only: bool = False,
     ) -> dict[str, Any]:
         clean_mac = mac.replace("-", ":").upper().strip() if mac and mac.strip() else None
         fetch_limit = min(limit * 4, 800) if clean_sites else limit
@@ -765,6 +1540,7 @@ class NetworkMonitor:
             limit=fetch_limit,
             search=search,
             hide_noise=True if clean_sites else hide_noise,
+            blocked_only=blocked_only,
         )
         if clean_sites:
             visits = collapse_clean_visits(visits, dedupe_window_sec=90.0)[:limit]
@@ -826,6 +1602,7 @@ class NetworkMonitor:
             dev["session_ul_pkts"] = 0
 
     async def start(self) -> None:
+        self._event_loop = asyncio.get_running_loop()
         if settings.dns_enabled:
             await self.dns_server.start()
         if self.auto_enable_traffic_monitor and self.router.capabilities.traffic_monitor_toggle:
@@ -874,8 +1651,37 @@ class NetworkMonitor:
                     self._latest_state = err_state
                     self._broadcast(err_state)
             elapsed = time.monotonic() - t0
+            if settings.dns_enabled and (time.monotonic() - self._last_dns_health_check >= 30.0):
+                self._last_dns_health_check = time.monotonic()
+                try:
+                    cur_ip = (
+                        resolve_lan_ip(settings.router_host)
+                        if (not settings.dns_bind_ip or settings.dns_bind_ip == "auto")
+                        else settings.dns_bind_ip
+                    )
+                    healthy = await self.dns_server.probe_self(timeout=1.2)
+                    ip_changed = bool(cur_ip and cur_ip != "127.0.0.1" and cur_ip != self.dns_server.bind_ip)
+                    if not healthy or ip_changed:
+                        await self.dns_server.restart(cur_ip if (cur_ip and cur_ip != "127.0.0.1") else None)
+                except Exception:
+                    pass
             target_interval = self.poll_interval if len(self._subscribers) > 0 else max(self.poll_interval, 5.0)
             await asyncio.sleep(max(0.3, target_interval - elapsed))
+
+    def _get_local_adapter_dns(self, now: float) -> list[str]:
+        if now - self._last_local_dns_poll >= 15.0:
+            self._last_local_dns_poll = now
+            try:
+                from setup_helper import _detect_active_interface, get_adapter_dns_info
+
+                iface = _detect_active_interface()
+                adapter = iface.get("adapter_name") or ""
+                if adapter:
+                    _, servers = get_adapter_dns_info(adapter)
+                    self._local_dns_cache = list(servers or [])
+            except Exception:
+                pass
+        return self._local_dns_cache
 
     def _collect_once(self) -> dict[str, Any]:
         now = time.time()
@@ -1179,6 +1985,7 @@ class NetworkMonitor:
                 "dns_blocked": mac in self._dns_blocked,
                 "router_banned": mac in self._router_banned,
                 "is_kicking": self._kicking_until.get(mac, 0.0) > now,
+                "bandwidth_cap": self._bandwidth_caps.get(mac),
             })
 
         # Mark offline devices
@@ -1215,6 +2022,7 @@ class NetworkMonitor:
                     "dns_blocked": mac in self._dns_blocked,
                     "router_banned": mac in self._router_banned,
                     "is_kicking": self._kicking_until.get(mac, 0.0) > now,
+                    "bandwidth_cap": self._bandwidth_caps.get(mac),
                 })
 
         self.db.upsert_devices(upsert_rows)
@@ -1292,7 +2100,20 @@ class NetworkMonitor:
             devices=devices_out,
         )
 
-        # Record sample
+        # Record sample + permanent hourly rollups (with activity metadata)
+        dev_hourly_meta: dict[str, tuple[float, float, float, str, str]] = {}
+        for _, d_mac, d_dl_bps, d_ul_bps in device_sample_rows:
+            d_dl_b, d_ul_b = tick_bytes_by_mac.get(d_mac, (0.0, 0.0))
+            act_sec = dt if (d_dl_bps + d_ul_bps) >= 5000.0 else 0.0
+            act = self._dev_activity.get(d_mac) or {}
+            dev_hourly_meta[d_mac] = (
+                float(d_dl_b),
+                float(d_ul_b),
+                float(act_sec),
+                str(act.get("service") or ""),
+                str(act.get("category") or ""),
+            )
+
         net_sample = {
             "ts": now,
             "total_dl_bps": round(total_dl_bps, 1),
@@ -1307,13 +2128,20 @@ class NetworkMonitor:
             "online_count": sum(1 for d in devices_out if d["is_online"]),
             "diagnosis_code": diagnosis["code"],
         }
-        self.db.record_samples(net_sample, device_sample_rows)
+        self.db.record_samples(
+            net_sample,
+            device_sample_rows,
+            dt_sec=dt,
+            crc_delta=crc_delta,
+            device_hourly_meta=dev_hourly_meta,
+        )
         self._history_cache.append(net_sample)
         self._prev_ts = now
 
         # Sort online devices first by current speed descending + attach DNS health
         top_services = self.db.get_top_service_per_mac()
         dns_counts = self.db.get_recent_dns_summary_per_mac(minutes=60)
+        router_dns_pointing = bool(self._dhcp_dns_info().get("pointing_to_this_pc"))
         for d in devices_out:
             d["top_service"] = top_services.get(d["mac"])
             if d["is_online"] and d.get("ip"):
@@ -1327,21 +2155,36 @@ class NetworkMonitor:
             sess_bytes = (d.get("session_dl_bytes") or 0) + (d.get("session_ul_bytes") or 0)
             cur_bps = (d.get("dl_bps") or 0) + (d.get("ul_bps") or 0)
             if d.get("is_this_pc"):
-                d["dns_state"] = "active" if counts["real"] > 0 else "this_pc"
-                d["dns_hint"] = (
-                    f"This PC - DNS monitored ({counts['total']} queries / 1h) + live TCP processes"
-                    if counts["real"] > 0
-                    else "This PC - live TCP processes tracked locally (adapter uses external DNS)"
-                )
+                local_dns = self._get_local_adapter_dns(now)
+                if local_dns and self.dns_server.bind_ip not in local_dns and "127.0.0.1" not in local_dns:
+                    d["dns_state"] = "bypassed"
+                    d["dns_hint"] = (
+                        f"This PC is overriding DHCP DNS with {', '.join(local_dns)} - "
+                        "click Fix DNS Now or set Wi-Fi DNS to Automatic."
+                    )
+                else:
+                    d["dns_state"] = "active" if counts["real"] > 0 else "this_pc"
+                    d["dns_hint"] = (
+                        f"This PC - DNS monitored ({counts['total']} queries / 1h) + live TCP processes"
+                        if counts["real"] > 0
+                        else "This PC - live TCP processes tracked locally (adapter uses external DNS)"
+                    )
             elif counts["real"] >= 3:
                 d["dns_state"] = "active"
                 d["dns_hint"] = f"DNS monitored ({counts['total']} queries / 1h)"
             elif d["is_online"] and (sess_bytes > 3_000_000 or cur_bps > 50_000):
-                d["dns_state"] = "bypassed"
-                d["dns_hint"] = (
-                    "Traffic active with almost no DNS hits - likely Private DNS / DoH, "
-                    "iCloud Private Relay, or an old DHCP lease. Reconnect Wi-Fi or turn off Private DNS."
-                )
+                if not router_dns_pointing:
+                    d["dns_state"] = "router_off"
+                    d["dns_hint"] = (
+                        "Router LAN DNS is currently set to external DNS (8.8.8.8) — "
+                        "click Fix DNS Now to route devices through WiFi Pulse."
+                    )
+                else:
+                    d["dns_state"] = "bypassed"
+                    d["dns_hint"] = (
+                        "Traffic active with almost no DNS hits - likely Private DNS / DoH, "
+                        "iCloud Private Relay, or an old DHCP lease. Reconnect Wi-Fi or turn off Private DNS."
+                    )
             elif counts["total"] > 0:
                 d["dns_state"] = "active"
                 d["dns_hint"] = f"DNS active ({counts['total']} queries / 1h)"
@@ -1469,16 +2312,39 @@ class NetworkMonitor:
         wan_jitter = round(statistics.pstdev(self._wan_rtt_window), 1) if len(self._wan_rtt_window) >= 3 else 0.0
 
         self._sync_dns_blocked_ips()
+        ip_map: dict[str, str] = {}
+        for d in devices_out:
+            d["filter_rules"] = self.dns_filter.get_device_rule_summary(d["mac"])
+            if d.get("ip"):
+                ip_map[str(d["ip"])] = d["mac"]
+        if self._local_mac:
+            ip_map["127.0.0.1"] = self._local_mac
+        self.dns_filter.update_ip_map(ip_map)
+
         if self.router.capabilities.access_control and (now - self._last_ban_poll >= 15.0):
             self._last_ban_poll = now
             try:
                 self._router_banned = {b["mac"]: b for b in self.router.get_banned_devices()}
             except Exception:
                 pass
+        if self.router.capabilities.bandwidth_control and (now - self._last_tc_poll >= 30.0):
+            self._last_tc_poll = now
+            try:
+                self._router_tc_info = self.router.get_bandwidth_control()
+            except Exception:
+                pass
+        if self.router.capabilities.guest_wifi and (now - self._last_guest_poll >= 30.0):
+            self._last_guest_poll = now
+            try:
+                self._guest_wifi_cache = self.router.get_guest_wifi()
+            except Exception:
+                pass
 
         dns_st = self.dns_server.status()
         dns_st["upstreams"] = list(self.dns_server.upstreams)
         dns_st["router_dhcp_dns"] = self._dhcp_dns_info()
+        lan_cfg = self.get_lan_access_config()
+        gw_cache = self._guest_wifi_cache or {}
 
         return {
             "status": "ok",
@@ -1486,6 +2352,19 @@ class NetworkMonitor:
             "paused": self._paused,
             "devices": devices_out,
             "dns_status": dns_st,
+            "dns_shield": self.get_dns_shield_state(),
+            "bandwidth_control": self._build_bandwidth_control_state(dsl_info),
+            "lan_access": {
+                "enabled": lan_cfg["enabled"],
+                "has_pin": lan_cfg["has_pin"],
+                "url": lan_cfg["url"],
+            },
+            "guest_wifi": {
+                "supported": bool(self.router.capabilities.guest_wifi),
+                "enabled": bool(gw_cache.get("enabled")),
+                "ssid": str(gw_cache.get("ssid") or "TP-Link_Guest"),
+                "expires_at": self._guest_expires_at if (self._guest_expires_at and self._guest_expires_at > now and gw_cache.get("enabled")) else None,
+            },
             "access_control": {
                 "router_ban_supported": self.router.capabilities.access_control,
                 "native_kick_supported": self.router.capabilities.native_kick,

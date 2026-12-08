@@ -61,6 +61,8 @@ class RouterCapabilities:
     radio_details: bool = False
     access_control: bool = False
     native_kick: bool = False
+    bandwidth_control: bool = False
+    guest_wifi: bool = False
 
 
 class RouterAdapter(ABC):
@@ -119,6 +121,42 @@ class RouterAdapter(ABC):
             else:
                 errors.append(str(res.get("error") or f"Failed to unban {mac}"))
         return {"ok": len(errors) == 0, "unbanned": unbanned, "errors": errors}
+
+    def bounce_wifi_radios(self) -> dict[str, Any]:
+        return {"ok": False, "error": "Wi-Fi radio bounce is not supported by this router adapter"}
+
+    def get_bandwidth_control(self) -> dict[str, Any]:
+        return {"supported": False, "enabled": False, "up_total_kbps": 0, "down_total_kbps": 0, "rules": []}
+
+    def set_device_bandwidth_cap(
+        self,
+        ip: str,
+        down_max_kbps: int,
+        up_max_kbps: int,
+        *,
+        mac: str = "",
+        precedence: int = 5,
+    ) -> dict[str, Any]:
+        return {"ok": False, "error": "Bandwidth throttling is not supported by this router adapter"}
+
+    def remove_device_bandwidth_cap(self, ip: str) -> dict[str, Any]:
+        return {"ok": False, "error": "Bandwidth throttling is not supported by this router adapter"}
+
+    def get_guest_wifi(self) -> dict[str, Any]:
+        return {"supported": False, "enabled": False}
+
+    def set_guest_wifi(
+        self,
+        *,
+        enabled: bool,
+        ssid: str = "",
+        password: str = "",
+        down_kbps: int = 0,
+        up_kbps: int = 0,
+        isolate_clients: bool = True,
+        allow_lan: bool = False,
+    ) -> dict[str, Any]:
+        return {"ok": False, "error": "Guest Wi-Fi control is not supported by this router adapter"}
 
     def logout(self) -> None:
         return None

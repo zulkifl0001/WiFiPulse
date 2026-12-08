@@ -5,44 +5,114 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>WiFi Pulse - Live Router &amp; Network Monitor</title>
-  <link rel="stylesheet" href="/static/styles.css?v=14">
+  <link rel="icon" type="image/png" href="/static/favicon.png">
+  <link rel="stylesheet" href="/static/styles.css?v=24">
 </head>
 <body>
+  <dialog class="Drawer" id="nav-drawer" aria-label="Navigation menu">
+    <div class="Drawer-scroller">
+      <nav class="Drawer-sheet">
+        <div class="drawer-head">
+          <div class="brand-title">
+            <span class="pulse-dot" aria-hidden="true"></span>
+            <strong>WiFi Pulse</strong>
+          </div>
+          <button type="button" class="btn btn-secondary btn-xs" id="drawer-close" aria-label="Close menu" autofocus>✕</button>
+        </div>
+
+        <div class="drawer-section-label">Dashboard Sections</div>
+        <ul class="drawer-nav-list">
+          <li>
+            <button type="button" class="drawer-nav-btn active" data-nav-view="overview">
+              <span>Overview</span>
+              <span class="muted">Live &amp; Charts</span>
+            </button>
+          </li>
+          <li>
+            <button type="button" class="drawer-nav-btn" data-nav-view="devices">
+              <span>Devices &amp; Controls</span>
+              <span class="badge badge-muted" id="nav-badge-devices">--</span>
+            </button>
+          </li>
+          <li>
+            <button type="button" class="drawer-nav-btn" data-nav-view="shield">
+              <span>DNS Shield &amp; Ads</span>
+              <span class="badge badge-muted" id="nav-badge-shield">0</span>
+            </button>
+          </li>
+          <li>
+            <button type="button" class="drawer-nav-btn" data-nav-view="privacy">
+              <span>Spy-O-Meter</span>
+              <span class="badge badge-muted" id="nav-badge-privacy">--</span>
+            </button>
+          </li>
+          <li>
+            <button type="button" class="drawer-nav-btn" data-nav-view="history">
+              <span>Website History</span>
+              <span class="muted">Timeline</span>
+            </button>
+          </li>
+          <li>
+            <button type="button" class="drawer-nav-btn" data-nav-view="network">
+              <span>Network &amp; Tools</span>
+              <span class="muted">.home &amp; Radios</span>
+            </button>
+          </li>
+        </ul>
+
+        <div class="drawer-divider"></div>
+        <div class="drawer-section-label">Quick Tools</div>
+        <div class="drawer-tools">
+          <button type="button" class="btn btn-secondary hidden" id="btn-guest-wifi" title="1-click Guest Wi-Fi toggle, speed limit, QR code, and auto-off timer">
+            Guest Wi-Fi
+          </button>
+          <button type="button" class="btn btn-secondary" id="btn-lan-access" title="Open WiFi Pulse from your phone on the same Wi-Fi with PIN protection">
+            Phone Access
+          </button>
+          <button type="button" class="btn btn-secondary" id="btn-setup-wizard" title="Run first-time network and DNS setup checks">
+            Setup Wizard <span class="setup-dot hidden" id="setup-dot" aria-hidden="true"></span>
+          </button>
+          <button type="button" class="btn btn-secondary" id="btn-router-login" title="Sign in to your router or open Router Admin directly">
+            Router Login
+          </button>
+          <button type="button" class="btn btn-secondary" id="btn-traffic-mon" title="Toggle router Traffic Monitor (STAT_CFG)">
+            Traffic Monitor: <span id="traffic-mon-label">…</span>
+          </button>
+          <button type="button" class="btn btn-secondary" id="btn-reset">Reset Sessions</button>
+        </div>
+      </nav>
+    </div>
+  </dialog>
+
   <header class="topbar">
     <div class="brand">
       <div class="brand-title">
+        <button type="button" class="btn btn-secondary menu-trigger-btn" id="drawer-open" aria-label="Open navigation menu" aria-expanded="false" aria-controls="nav-drawer">
+          ☰ Menu
+        </button>
         <span class="pulse-dot" id="live-dot" aria-hidden="true"></span>
         <h1>WiFi Pulse</h1>
         <span class="badge badge-muted" id="router-badge">Router</span>
+        <span class="badge badge-svc" id="active-view-pill">Overview</span>
       </div>
       <p class="brand-sub" id="router-meta">Connecting to router…</p>
     </div>
 
     <div class="toolbar">
-      <button type="button" class="btn btn-secondary" id="btn-setup-wizard" title="Run first-time network and DNS setup checks">
-        Setup Wizard <span class="setup-dot hidden" id="setup-dot" aria-hidden="true"></span>
-      </button>
-      <button type="button" class="btn btn-secondary" id="btn-router-login" title="Sign in to your router or open Router Admin directly">
-        Router Login
-      </button>
       <button type="button" class="btn btn-secondary" id="btn-privacy" aria-pressed="false" title="Anonymize device names, MACs, SSIDs, and WAN IP for screenshots">
         Privacy Blur: OFF
       </button>
       <button type="button" class="btn btn-secondary" id="btn-demo" aria-pressed="false" title="Preview simulated household traffic without touching your router">
         Demo Mode: OFF
       </button>
-      <button type="button" class="btn btn-secondary" id="btn-traffic-mon" title="Toggle router Traffic Monitor (STAT_CFG)">
-        Traffic Monitor: <span id="traffic-mon-label">…</span>
-      </button>
       <button type="button" class="btn btn-secondary" id="btn-pause">Pause</button>
-      <button type="button" class="btn btn-secondary" id="btn-reset">Reset Sessions</button>
       <span class="ws-pill" id="ws-status">Connecting</span>
     </div>
   </header>
 
   <main class="container">
     <!-- Live Diagnosis Banner -->
-    <section class="diag-banner diag-info" id="diag-banner" aria-live="polite">
+    <section class="diag-banner diag-info" id="diag-banner" data-view="overview" aria-live="polite">
       <div class="diag-main">
         <strong id="diag-title">Initializing telemetry…</strong>
         <p id="diag-detail">Polling router and local network probes.</p>
@@ -51,7 +121,7 @@
     </section>
 
     <!-- 6 KPI Cards -->
-    <section class="kpi-grid" aria-label="Live network metrics">
+    <section class="kpi-grid" data-view="overview" aria-label="Live network metrics">
       <article class="kpi-card">
         <div class="kpi-label">Active Devices</div>
         <div class="kpi-value" id="kpi-devices">--</div>
@@ -90,7 +160,7 @@
     </section>
 
     <!-- 2 Synchronized Live Charts -->
-    <section class="charts-grid" aria-label="Live time-series charts">
+    <section class="charts-grid" data-view="overview" aria-label="Live time-series charts">
       <article class="panel">
         <div class="panel-head">
           <h2>House Bandwidth Over Time (Mbps)</h2>
@@ -143,7 +213,7 @@
     </section>
 
     <!-- Right Now: Live Activity Intelligence -->
-    <section class="panel" id="activity-panel" aria-label="Live household activity">
+    <section class="panel" id="activity-panel" data-view="overview" aria-label="Live household activity">
       <div class="panel-head">
         <div>
           <h2>Right Now: What's Happening on Your Wi-Fi</h2>
@@ -161,7 +231,7 @@
     </section>
 
     <!-- Connected Devices Table -->
-    <section class="panel">
+    <section class="panel" id="devices-panel" data-view="devices">
       <div class="panel-head">
         <div>
           <h2 id="devices-heading">Connected Devices &amp; Usage</h2>
@@ -175,11 +245,32 @@
         </div>
       </div>
 
+      <div id="dns-fix-banner" class="dns-fix-banner hidden" role="status">
+        <div class="dns-fix-banner-copy">
+          <strong>DNS Monitor Bypassed:</strong>
+          <span id="dns-fix-banner-text">Router LAN DNS is not pointing to WiFi Pulse.</span>
+          <span class="muted" id="dns-fix-banner-status"></span>
+        </div>
+        <div class="toolbar">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-fix-dns-now">Fix DNS Now</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-fix-dns-refresh" title="Fix DNS and briefly reconnect Wi-Fi so phones &amp; TVs pick up the new DNS immediately">Fix &amp; Refresh Wi-Fi</button>
+        </div>
+      </div>
+
       <div id="table-status" class="sr-only" role="status"></div>
 
       <div tabindex="0" role="region" aria-labelledby="devices-caption" class="table-wrapper">
         <table id="devices-table">
           <caption id="devices-caption" class="sr-only">Connected Wi-Fi and LAN devices with current and cumulative data usage</caption>
+          <colgroup>
+            <col class="col-device">
+            <col class="col-band">
+            <col class="col-net">
+            <col class="col-since">
+            <col class="col-speed">
+            <col class="col-used">
+            <col class="col-pkts">
+          </colgroup>
           <thead>
             <tr>
               <th scope="col" data-type="string">
@@ -232,6 +323,8 @@
           </div>
           <div class="toolbar">
             <div class="detail-access-bar hidden" id="detail-access-bar">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-dev-rules">Block Apps / Sites</button>
+              <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-dev-cap">Speed Cap</button>
               <button type="button" class="btn btn-secondary btn-sm" id="btn-dev-dns-block">DNS Block</button>
               <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-dev-quick-kick">Quick Reconnect (10s)</button>
               <button type="button" class="btn btn-danger btn-sm hidden" id="btn-dev-kick">Pause (1m)</button>
@@ -278,6 +371,8 @@
               <option value="today" selected>Today</option>
               <option value="7d">Last 7 Days</option>
               <option value="30d">Last 30 Days</option>
+              <option value="180d">Last 6 Months</option>
+              <option value="all">All Time</option>
             </select>
           </div>
           <div class="dest-table-wrap">
@@ -311,19 +406,163 @@
       </div>
     </section>
 
-    <!-- Blocked & Banned Devices -->
-    <section class="panel hidden" id="blocked-panel" aria-label="Blocked and banned devices">
+    <!-- DNS Shield & Ad Blocker -->
+    <section class="panel" id="dns-shield-panel" data-view="shield" aria-label="DNS Shield and Ad Blocker">
       <div class="panel-head">
         <div>
-          <h2>Blocked &amp; Banned Devices</h2>
-          <p class="panel-sub">Devices currently banned on your router or blocked by local DNS.</p>
+          <h2>DNS Shield &amp; Ad Blocker</h2>
+          <p class="panel-sub" id="shield-status-line">Built-in household ad &amp; tracker blocker + custom domain rules.</p>
+        </div>
+        <div class="toolbar">
+          <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-bounce-wifi">Refresh All DNS (Bounce Wi-Fi)</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-adblock-toggle">Ad Blocker: OFF</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-adblock-update">Update Blocklist</button>
+        </div>
+      </div>
+
+      <div class="shield-stats">
+        <div class="shield-stat-card">
+          <span class="kpi-label">Ads Blocked Today</span>
+          <strong class="shield-stat-val" id="shield-ads-today">0</strong>
+        </div>
+        <div class="shield-stat-card">
+          <span class="kpi-label">Ads Blocked (All-Time)</span>
+          <strong class="shield-stat-val" id="shield-ads-alltime">0</strong>
+        </div>
+        <div class="shield-stat-card">
+          <span class="kpi-label">App / Site Blocks Today</span>
+          <strong class="shield-stat-val" id="shield-apps-today">0</strong>
+        </div>
+        <div class="shield-stat-card">
+          <span class="kpi-label">Active Blocklist</span>
+          <strong class="shield-stat-val" id="shield-list-size">Built-in</strong>
+        </div>
+      </div>
+
+      <div class="shield-lists-grid">
+        <div class="shield-list-box">
+          <h3>Household Custom Blocklist</h3>
+          <form class="shield-add-form" id="shield-block-form">
+            <input type="text" id="shield-block-input" class="search-input" placeholder="Block domain for all devices (e.g. tiktok.com)">
+            <button type="submit" class="btn btn-danger btn-sm" id="btn-shield-block-add">Block</button>
+          </form>
+          <div class="rule-chip-list" id="shield-block-chips"></div>
+        </div>
+        <div class="shield-list-box">
+          <h3>Allowlist / Whitelist</h3>
+          <form class="shield-add-form" id="shield-allow-form">
+            <input type="text" id="shield-allow-input" class="search-input" placeholder="Always allow domain (overrides Ad Blocker &amp; apps)">
+            <button type="submit" class="btn btn-secondary btn-sm" id="btn-shield-allow-add">Allow</button>
+          </form>
+          <div class="rule-chip-list" id="shield-allow-chips"></div>
+        </div>
+      </div>
+
+      <div class="blocked-ads-section">
+        <div class="blocked-ads-head">
+          <div>
+            <h3 id="blocked-ads-heading">Permanent Blocked Ads Log</h3>
+            <p class="panel-sub" id="blocked-ads-summary">Every blocked ad &amp; tracker is saved permanently with device, active site/app, and ad target.</p>
+          </div>
+          <div class="toolbar">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-export-blocked-ads">Export CSV</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-blocked-ads">Refresh</button>
+          </div>
+        </div>
+
+        <search class="history-controls blocked-ads-controls">
+          <select id="blocked-ads-device" class="select-input" aria-label="Filter blocked ads by device">
+            <option value="">All Devices</option>
+          </select>
+          <input type="search" id="blocked-ads-search" class="search-input" placeholder="Search ad domain, network, website/service, or device…">
+        </search>
+
+        <div class="dest-table-wrap blocked-ads-table-wrap" tabindex="0" role="region" aria-labelledby="blocked-ads-heading">
+          <table class="compact-table fixed-log-table" id="blocked-ads-table">
+            <colgroup>
+              <col class="col-ad-time">
+              <col class="col-ad-dev">
+              <col class="col-ad-ctx">
+              <col class="col-ad-target">
+            </colgroup>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Device</th>
+                <th>While Using (Site / App)</th>
+                <th>Blocked Ad / Target Domain</th>
+              </tr>
+            </thead>
+            <tbody id="blocked-ads-tbody"></tbody>
+          </table>
+        </div>
+
+        <div class="blocked-ads-footer">
+          <span class="muted" id="blocked-ads-count">0 entries</span>
+          <span class="muted">Note: DNS logs the exact ad server or click-redirect domain requested; final advertiser URLs inside encrypted HTTPS banners are hidden before click.</span>
+          <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-blocked-ads-more">Load More</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Device Spy-O-Meter (Privacy & Tracker Grade) -->
+    <section class="panel" id="spy-panel" data-view="privacy" aria-label="Device Spy-O-Meter">
+      <div class="panel-head">
+        <div>
+          <h2>Device Spy-O-Meter (Privacy &amp; Tracker Grade)</h2>
+          <p class="panel-sub">Grades every device (A+ to F) on how aggressively it phones home to hidden ad trackers, Smart TV telemetry, and analytics SDKs.</p>
+        </div>
+        <div class="toolbar">
+          <select id="spy-range-select" class="select-input" aria-label="Spy-O-Meter time range">
+            <option value="24" selected>Last 24 hours</option>
+            <option value="168">Last 7 days</option>
+            <option value="720">Last 30 days</option>
+            <option value="0">All Time</option>
+          </select>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-spy-refresh">Refresh</button>
+        </div>
+      </div>
+
+      <div class="spy-summary-grid">
+        <div class="shield-stat-card">
+          <span class="shield-stat-label">Household Grade</span>
+          <strong class="shield-stat-val" id="spy-house-grade">--</strong>
+        </div>
+        <div class="shield-stat-card">
+          <span class="shield-stat-label">Tracker Pings</span>
+          <strong class="shield-stat-val" id="spy-house-hits">0</strong>
+        </div>
+        <div class="shield-stat-card">
+          <span class="shield-stat-label">Trackers Blocked</span>
+          <strong class="shield-stat-val" id="spy-house-blocked">0</strong>
+        </div>
+        <div class="shield-stat-card">
+          <span class="shield-stat-label">Noisiest Device</span>
+          <strong class="shield-stat-val" id="spy-noisiest-dev">--</strong>
+        </div>
+      </div>
+
+      <div class="spy-cat-wrap">
+        <div class="spy-cat-bar" id="spy-cat-bar" aria-label="Tracker categories breakdown"></div>
+        <div class="spy-cat-legend" id="spy-cat-legend"></div>
+      </div>
+
+      <div class="spy-device-grid" id="spy-device-grid"></div>
+    </section>
+
+    <!-- Blocked, Banned & Throttled Devices -->
+    <section class="panel hidden" id="blocked-panel" data-view="devices" aria-label="Blocked, banned, and throttled devices">
+      <div class="panel-head">
+        <div>
+          <h2>Blocked, Banned &amp; Throttled Devices</h2>
+          <p class="panel-sub">Devices currently banned on your router, blocked by local DNS, or capped via Router QoS.</p>
         </div>
       </div>
       <div class="blocked-list" id="blocked-list"></div>
     </section>
 
     <!-- Websites, Servers & Live DNS Feed -->
-    <section class="panel" id="destinations-panel">
+    <section class="panel" id="destinations-panel" data-view="history">
       <div class="panel-head">
         <div>
           <h2>Websites, Servers &amp; Visit History</h2>
@@ -368,12 +607,18 @@
           <option value="60" selected>Last 1 hour</option>
           <option value="360">Last 6 hours</option>
           <option value="1440">Last 24 hours</option>
+          <option value="10080">Last 7 days</option>
+          <option value="43200">Last 30 days</option>
+          <option value="0">All Time</option>
         </select>
         <label class="toggle-check">
           <input type="checkbox" id="clean-sites-check" checked> Main websites only
         </label>
         <label class="toggle-check">
           <input type="checkbox" id="hide-noise-check" checked> Hide background noise
+        </label>
+        <label class="toggle-check">
+          <input type="checkbox" id="blocked-only-check"> Blocked only
         </label>
         <input type="search" id="dest-filter" class="search-input" placeholder="Filter domain, service, process…">
       </search>
@@ -413,12 +658,48 @@
       </div>
     </section>
 
+    <!-- Custom .home Local Domains -->
+    <section class="panel" id="local-domains-panel" data-view="network" aria-label="Custom .home local domains">
+      <div class="panel-head">
+        <div>
+          <h2>Custom <code>.home</code> Local Domains</h2>
+          <p class="panel-sub">Map friendly names like <code>pulse.home</code> or <code>jellyfin.home</code> to local IP addresses across all DNS-monitored devices.</p>
+        </div>
+      </div>
+
+      <form class="local-domain-form" id="local-domain-form">
+        <input type="text" id="local-domain-host" class="search-input" placeholder="Hostname (e.g. jellyfin.home or nas)">
+        <input type="text" id="local-domain-ip" class="search-input" placeholder="Local IPv4 (e.g. 192.168.1.50)">
+        <input type="text" id="local-domain-label" class="search-input" placeholder="Label (optional)">
+        <button type="submit" class="btn btn-primary btn-sm" id="btn-local-domain-add">Add Shortcut</button>
+      </form>
+      <div class="setup-feedback hidden" id="local-domain-feedback" aria-live="polite"></div>
+
+      <div class="dest-table-wrap" style="margin-top: 10px;">
+        <table class="compact-table">
+          <thead>
+            <tr>
+              <th>Local Domain</th>
+              <th>Target IPv4</th>
+              <th>Description</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="local-domains-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
     <!-- Router Radios & Interfaces -->
-    <section class="panel" id="radios-panel">
+    <section class="panel" id="radios-panel" data-view="network">
       <div class="panel-head">
         <h2>Router Radios &amp; WAN Details</h2>
       </div>
       <div class="radios-grid" id="radios-grid"></div>
+      <div class="storage-archive-bar" id="storage-archive-bar">
+        <strong>Local Permanent Archive:</strong>
+        <span class="muted" id="storage-stats-line">Loading local database status…</span>
+      </div>
     </section>
   </main>
 
@@ -692,6 +973,256 @@
     </div>
   </dialog>
 
-  <script src="/static/app.js?v=14"></script>
+  <dialog id="device-rules-dialog" class="setup-dialog" closedby="any" aria-labelledby="dev-rules-title">
+    <div class="setup-dialog-head">
+      <div>
+        <h1 id="dev-rules-title">Block Apps &amp; Sites</h1>
+        <p class="panel-sub" id="dev-rules-sub">Choose which apps, categories, or custom domains to block for this device.</p>
+      </div>
+      <form method="dialog">
+        <button type="submit" class="btn btn-secondary" aria-label="Close device rules">Close</button>
+      </form>
+    </div>
+
+    <div class="setup-feedback hidden" id="dev-rules-feedback" aria-live="polite"></div>
+    <div class="dns-warning-bar hidden" id="dev-rules-dns-warn" role="status"></div>
+
+    <div class="setup-steps">
+      <section class="setup-step">
+        <label class="toggle-check">
+          <input type="checkbox" id="dev-rules-adblock-bypass">
+          <span><strong>Bypass Household Ad Blocker</strong> for this device (use if an app/game breaks with Ad Blocker ON)</span>
+        </label>
+      </section>
+
+      <section class="setup-step">
+        <h2>App &amp; Category Blocks</h2>
+        <p class="setup-step-desc">Click any app or category to toggle blocking immediately via local DNS.</p>
+        <div class="app-rules-groups" id="dev-rules-app-grid"></div>
+      </section>
+
+      <section class="setup-step">
+        <h2>Custom Blocked Domains (This Device Only)</h2>
+        <form class="shield-add-form" id="dev-rules-domain-form">
+          <input type="text" id="dev-rules-domain-input" class="search-input" placeholder="e.g. twitch.tv or store.steampowered.com">
+          <button type="submit" class="btn btn-danger btn-sm" id="btn-dev-rules-domain-add">Block Domain</button>
+        </form>
+        <div class="rule-chip-list" id="dev-rules-domain-chips"></div>
+      </section>
+    </div>
+
+    <div class="setup-footer" style="justify-content: space-between;">
+      <button type="button" class="btn btn-secondary hidden" id="btn-dev-rules-drop">Drop Active Connections (10s)</button>
+      <form method="dialog" style="margin-left: auto;">
+        <button type="submit" class="btn btn-primary" autofocus>Done</button>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog id="speed-cap-dialog" class="setup-dialog info-dialog" closedby="any" aria-labelledby="cap-dialog-title">
+    <div class="setup-dialog-head">
+      <div>
+        <h1 id="cap-dialog-title">Bandwidth Speed Cap</h1>
+        <p class="panel-sub" id="cap-dialog-sub">Throttle this device cleanly on your router without disconnecting it.</p>
+      </div>
+      <form method="dialog">
+        <button type="submit" class="btn btn-secondary" aria-label="Close">Close</button>
+      </form>
+    </div>
+
+    <div class="setup-steps">
+      <section class="setup-step">
+        <h2>Quick Presets</h2>
+        <div class="cap-presets">
+          <button type="button" class="app-chip cap-preset-btn" data-down="5" data-up="1">720p Smooth (5 / 1 Mbps)</button>
+          <button type="button" class="app-chip cap-preset-btn" data-down="10" data-up="2">1080p Stream (10 / 2 Mbps)</button>
+          <button type="button" class="app-chip cap-preset-btn" data-down="2" data-up="0.5">Light Browse (2 / 0.5 Mbps)</button>
+          <button type="button" class="app-chip cap-preset-btn" data-down="1" data-up="0.5">Strict Throttle (1 / 0.5 Mbps)</button>
+        </div>
+      </section>
+
+      <section class="setup-step">
+        <div class="cap-slider-group">
+          <div class="cap-slider-head">
+            <label for="cap-down-slider"><strong>Download Cap:</strong> <output id="cap-down-out" for="cap-down-slider">5.0 Mbps</output></label>
+            <label class="toggle-check"><input type="checkbox" id="cap-down-unlim"> Unlimited</label>
+          </div>
+          <input type="range" id="cap-down-slider" class="cap-slider" min="0.5" max="72" step="0.5" value="5">
+        </div>
+
+        <div class="cap-slider-group">
+          <div class="cap-slider-head">
+            <label for="cap-up-slider"><strong>Upload Cap:</strong> <output id="cap-up-out" for="cap-up-slider">1.0 Mbps</output></label>
+            <label class="toggle-check"><input type="checkbox" id="cap-up-unlim"> Unlimited</label>
+          </div>
+          <input type="range" id="cap-up-slider" class="cap-slider" min="0.25" max="15" step="0.25" value="1">
+        </div>
+
+        <div class="cap-slider-head">
+          <label for="cap-precedence"><strong>Router Queue Priority:</strong></label>
+          <select id="cap-precedence" class="select-input">
+            <option value="1">1 (Highest)</option>
+            <option value="2">2</option>
+            <option value="3">3</option>
+            <option value="4">4</option>
+            <option value="5" selected>5 (Normal)</option>
+            <option value="6">6</option>
+            <option value="7">7</option>
+            <option value="8">8 (Lowest)</option>
+          </select>
+        </div>
+      </section>
+    </div>
+
+    <div class="setup-feedback hidden" id="cap-dialog-feedback" aria-live="polite"></div>
+
+    <div class="setup-footer" style="justify-content: space-between;">
+      <button type="button" class="btn btn-danger hidden" id="btn-cap-remove">Remove Cap</button>
+      <div class="toolbar" style="margin-left: auto;">
+        <form method="dialog">
+          <button type="submit" class="btn btn-secondary">Cancel</button>
+        </form>
+        <button type="button" class="btn btn-primary" id="btn-cap-apply">Apply Speed Cap</button>
+      </div>
+    </div>
+  </dialog>
+
+  <div id="pin-lock-overlay" class="pin-lock-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="pin-lock-title">
+    <form class="pin-lock-card" id="pin-lock-form">
+      <h2 id="pin-lock-title">WiFi Pulse Locked</h2>
+      <p class="panel-sub">Enter your WiFi Pulse PIN to access the household dashboard from your phone.</p>
+      <input type="password" id="pin-lock-input" class="search-input" placeholder="Enter PIN" autocomplete="current-password" required>
+      <div class="setup-feedback is-error hidden" id="pin-lock-error" aria-live="polite"></div>
+      <button type="submit" class="btn btn-primary" id="btn-pin-unlock">Unlock Dashboard</button>
+    </form>
+  </div>
+
+  <dialog id="lan-access-dialog" class="setup-dialog info-dialog" closedby="any" aria-labelledby="lan-access-title">
+    <div class="setup-dialog-head">
+      <div>
+        <h1 id="lan-access-title">Phone / LAN Access &amp; PIN Lock</h1>
+        <p class="panel-sub">Open WiFi Pulse from your phone on the same Wi-Fi, protected by a PIN.</p>
+      </div>
+      <form method="dialog">
+        <button type="submit" class="btn btn-secondary" aria-label="Close">Close</button>
+      </form>
+    </div>
+
+    <div class="setup-steps">
+      <section class="setup-step">
+        <label class="toggle-check">
+          <input type="checkbox" id="lan-access-enabled"> Enable LAN Phone Access on port 8765
+        </label>
+        <div class="setup-form-grid" style="margin-top: 8px;">
+          <label>
+            <span>Access PIN (4+ characters)</span>
+            <input type="password" id="lan-access-pin" class="search-input" placeholder="Enter new or updated PIN">
+          </label>
+        </div>
+        <p class="setup-step-desc" id="lan-pin-hint">Set a PIN before enabling LAN Phone Access.</p>
+      </section>
+
+      <section class="setup-step guest-qr-section">
+        <div>
+          <h2>Phone URL &amp; Scan QR</h2>
+          <div class="setup-copy-row" style="margin: 8px 0;">
+            <code class="mono" id="lan-access-url">--</code>
+            <button type="button" class="btn btn-secondary btn-xs" id="btn-copy-lan-url">Copy</button>
+          </div>
+          <p class="setup-step-desc">Scan this QR code with your iPhone or Android camera to open WiFi Pulse.</p>
+        </div>
+        <div class="qr-box" id="lan-qr-box"></div>
+      </section>
+    </div>
+
+    <div class="setup-feedback hidden" id="lan-access-feedback" aria-live="polite"></div>
+
+    <div class="setup-footer" style="justify-content: flex-end;">
+      <form method="dialog">
+        <button type="submit" class="btn btn-secondary">Close</button>
+      </form>
+      <button type="button" class="btn btn-primary" id="btn-save-lan-access">Save Phone Access</button>
+    </div>
+  </dialog>
+
+  <dialog id="guest-wifi-dialog" class="setup-dialog info-dialog" closedby="any" aria-labelledby="guest-wifi-title">
+    <div class="setup-dialog-head">
+      <div>
+        <h1 id="guest-wifi-title">Guest Wi-Fi &amp; QR Code</h1>
+        <p class="panel-sub" id="guest-wifi-sub">Isolated 2.4 GHz + 5 GHz visitor Wi-Fi with speed cap &amp; auto-off timer.</p>
+      </div>
+      <div class="setup-head-actions">
+        <span class="setup-badge setup-badge-muted" id="guest-wifi-badge">OFF</span>
+        <form method="dialog">
+          <button type="submit" class="btn btn-secondary" aria-label="Close">Close</button>
+        </form>
+      </div>
+    </div>
+
+    <div class="setup-steps">
+      <section class="setup-step">
+        <div class="setup-form-grid">
+          <label>
+            <span>Guest Network Name (SSID)</span>
+            <input type="text" id="guest-ssid-input" class="search-input" maxlength="32" placeholder="TP-Link_Guest">
+          </label>
+          <label>
+            <span>Password (8+ chars, or blank = Open)</span>
+            <input type="text" id="guest-pass-input" class="search-input" maxlength="63" placeholder="Leave blank for open Wi-Fi">
+          </label>
+          <label>
+            <span>Guest Speed Limit</span>
+            <select id="guest-speed-select" class="select-input">
+              <option value="0:0">Unlimited</option>
+              <option value="5000:1000">5 Mbps ↓ / 1 Mbps ↑</option>
+              <option value="10000:2000" selected>10 Mbps ↓ / 2 Mbps ↑</option>
+              <option value="20000:5000">20 Mbps ↓ / 5 Mbps ↑</option>
+            </select>
+          </label>
+          <label>
+            <span>Auto-Off Timer</span>
+            <select id="guest-timer-select" class="select-input">
+              <option value="0">No Timer (Stay On)</option>
+              <option value="60">1 Hour</option>
+              <option value="120">2 Hours</option>
+              <option value="240" selected>4 Hours</option>
+              <option value="480">8 Hours</option>
+            </select>
+          </label>
+        </div>
+        <div class="toolbar" style="margin-top: 8px;">
+          <label class="toggle-check">
+            <input type="checkbox" id="guest-block-lan" checked> Block Access to Home LAN
+          </label>
+          <label class="toggle-check">
+            <input type="checkbox" id="guest-isolate-clients" checked> Isolate Guest Clients
+          </label>
+        </div>
+      </section>
+
+      <section class="setup-step guest-qr-section">
+        <div>
+          <h2>Visitor Wi-Fi QR Code</h2>
+          <p class="setup-step-desc">Guests can scan this QR code with their phone camera to join automatically without typing the password.</p>
+          <p class="setup-step-desc mono" id="guest-qr-caption"></p>
+        </div>
+        <div class="qr-box" id="guest-qr-box"></div>
+      </section>
+    </div>
+
+    <div class="setup-feedback hidden" id="guest-wifi-feedback" aria-live="polite"></div>
+
+    <div class="setup-footer" style="justify-content: space-between;">
+      <button type="button" class="btn btn-danger hidden" id="btn-guest-off">Turn Off Guest Wi-Fi</button>
+      <div class="toolbar" style="margin-left: auto;">
+        <form method="dialog">
+          <button type="submit" class="btn btn-secondary">Close</button>
+        </form>
+        <button type="button" class="btn btn-primary" id="btn-guest-on">Turn On / Save Guest Wi-Fi</button>
+      </div>
+    </div>
+  </dialog>
+
+  <script src="/static/app.js?v=25"></script>
 </body>
 </html>

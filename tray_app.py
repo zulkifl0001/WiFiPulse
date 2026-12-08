@@ -37,6 +37,11 @@ kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 
+try:
+    shell32.SetCurrentProcessExplicitAppUserModelID("WiFiPulse.App")
+except Exception:
+    pass
+
 WM_NULL = 0x0000
 WM_DESTROY = 0x0002
 WM_QUERYENDSESSION = 0x0011
@@ -97,10 +102,14 @@ def _set_autostart(enabled: bool) -> None:
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
             if enabled:
-                py_exe = Path(sys.executable)
-                pyw_exe = py_exe.with_name("pythonw.exe")
-                runner = str(pyw_exe if pyw_exe.exists() else py_exe)
-                cmd = f'"{runner}" "{BASE_DIR / "tray_app.py"}"'
+                launcher_exe = BASE_DIR / "WiFi Pulse.exe"
+                if launcher_exe.exists():
+                    cmd = f'"{launcher_exe}"'
+                else:
+                    py_exe = Path(sys.executable)
+                    pyw_exe = py_exe.with_name("pythonw.exe")
+                    runner = str(pyw_exe if pyw_exe.exists() else py_exe)
+                    cmd = f'"{runner}" "{BASE_DIR / "tray_app.py"}"'
                 winreg.SetValueEx(k, _RUN_NAME, 0, winreg.REG_SZ, cmd)
             else:
                 try:
@@ -241,7 +250,7 @@ def main() -> None:
     dashboard_url = f"http://127.0.0.1:{settings.port}"
 
     # Start uvicorn in a non-daemon thread so clean shutdown logs out of router
-    uvi_config = uvicorn.Config(app, host="127.0.0.1", port=settings.port, log_config=None)
+    uvi_config = uvicorn.Config(app, host="0.0.0.0", port=settings.port, log_config=None)
     uvi_server = uvicorn.Server(uvi_config)
     server_thread = threading.Thread(target=uvi_server.run, name="uvicorn-thread", daemon=False)
     server_thread.start()

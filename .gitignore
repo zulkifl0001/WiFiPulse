@@ -13,3 +13,5 @@ build/
 dist/
 *.dmg
 *.zip
+adblock_hosts.txt
+WiFi Pulse.exe
